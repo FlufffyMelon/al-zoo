@@ -1,0 +1,9 @@
+_target_: GOLF.optim.conformation_optimizers.ConformationOptimizer
+
+n_parallel: ${n_parallel}
+
+optimizer:
+  _target_: GOLF.optim.Lion
+  _partial_: true
+  lr: 1
+  betas: (0.9, 0.999)

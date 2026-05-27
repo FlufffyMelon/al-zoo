@@ -1,0 +1,5 @@
+_target_: GOLF.uncertainty.surrogate_oracles.OpenFFOracle
+
+forcefield: openff-2.0.0.offxml
+platform: null  # CPU, CUDA, OpenCL, Reference, or null for auto
+verbose: false

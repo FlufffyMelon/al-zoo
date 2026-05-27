@@ -1,0 +1,33 @@
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  factor: 0.8
+  patience: 10
+  min_lr: 1.0e-7
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.MSELoss
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+  reduction: "mean"
+
+energy_loss_coef: 1.0
+force_loss_coef: 0.01
+batch_size: ${batch_size}
+clip_value: 1.0

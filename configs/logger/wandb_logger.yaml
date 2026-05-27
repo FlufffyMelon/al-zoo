@@ -1,0 +1,4 @@
+_target_: GOLF.logger.Logger
+
+keep_n_episodes: 100
+project_name: ${project_name}

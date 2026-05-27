@@ -1,0 +1,38 @@
+train_dataset:
+  _target_: GOLF.data.LMDBInMemoryDataset
+  db_path: ${db_path}
+  energy_scale: 1.0
+  force_scale: 1.0
+  transform: null
+  pre_transform: null
+
+train_distributed_sampler:
+  _target_: torch.utils.data.distributed.DistributedSampler
+  num_replicas: ${to_int:${oc.env:WORLD_SIZE}}
+  rank: ${to_int:${oc.env:RANK}}
+  shuffle: true
+
+train_dataloader:
+  _target_: torch_geometric.loader.DataLoader
+  batch_size: ${batch_size}
+  num_workers: 16
+
+eval_dataset:
+  _target_: GOLF.data.LMDBInMemoryDataset
+  db_path: ${eval_db_path}
+  energy_scale: 1.0
+  force_scale: 1.0
+  transform: null
+  pre_transform: null
+
+eval_distributed_sampler:
+  _target_: torch.utils.data.distributed.DistributedSampler
+  num_replicas: ${to_int:${oc.env:WORLD_SIZE}}
+  rank: ${to_int:${oc.env:RANK}}
+  shuffle: false
+
+eval_dataloader:
+  _target_: torch_geometric.loader.DataLoader
+  batch_size: ${eval_batch_size}
+  num_workers: 16
+

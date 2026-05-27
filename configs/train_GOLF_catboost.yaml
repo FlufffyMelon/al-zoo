@@ -1,0 +1,64 @@
+job_type: GOLF
+
+# Global parameters
+max_epochs_num: 200
+max_total_conformations: 10000
+num_epochs_per_update: 5
+num_training_episodes_per_update: 100
+batch_size: 16
+reset_optimizer_per_cycle: false
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 12
+eval_freq: 12
+
+# Logging parameters
+project_name: GOLF-nablaDFT-dimenet-catboost
+exp_name: GOLF-dimenet-catboost
+
+# Dataloader paths
+# db_path: /mnt/5tb/tsypin/data/train_medium.lmdb
+# eval_db_path: /mnt/5tb/tsypin/data/test_trajectories_initial.lmdb
+# log_dir: /mnt/5tb/tsypin/GOLF-pyg/results
+db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/train_medium.lmdb
+eval_db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/test_trajectories_initial.lmdb
+log_dir: /home/jovyan/semenchuk/GOLF-pyg/results
+
+# Checkpoint parameters
+# load_baseline: /mnt/5tb/tsypin/GOLF-pyg/checkpoints/GOLF_nablaDFT_baseline/light_cp_iter_500_nnp
+load_baseline:
+  - /home/jovyan/semenchuk/GOLF-pyg/checkpoints/dimenet-baseline-criteria/light_cp_iter_500_nnp
+load_trainer: null
+remap: True
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# Server parameters
+# redis_host: 0.0.0.0
+# redis_port: 6382
+redis_host: 10.232.120.89
+redis_port: 6381
+
+defaults:
+  - _self_
+  - data: GOLF_dataloader.yaml
+  - trainer: warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization_neural.yaml
+  - model: dimenetplusplus_oc.yaml
+  - logger: wandb_logger.yaml
+  - actor: single_actor.yaml
+  - surrogate_oracle: catboost_oracle.yaml
+  - genuine_oracle: dft_oracle.yaml
+  - calibration: catboost_calibration.yaml
+  - catboost: default.yaml
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 43

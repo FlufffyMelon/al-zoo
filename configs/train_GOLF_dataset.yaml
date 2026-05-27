@@ -1,0 +1,57 @@
+job_type: GOLF
+
+# Global parameters
+max_epochs_num: 250
+max_total_conformations: 10000
+num_epochs_per_update: 5
+num_training_episodes_per_update: 200
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 5
+
+# Logging parameters
+project_name: GOLF-pyg-dataset
+exp_name: GOLF-dataset
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/train_medium.lmdb
+eval_db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
+genuine_db_path: ${hydra:runtime.cwd}/../../data/train_large_filtered.lmdb
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# Checkpoint parameters
+load_baseline:
+  - ${hydra:runtime.cwd}/../../checkpoints/dimenet-baseline-train-medium/dimenet_baseline_train_medium_neural
+load_trainer: null
+full_checkpoint_freq: 5
+light_checkpoint_freq: 5
+
+# Server parameters
+redis_host: 10.233.30.252
+redis_port: 6380
+
+defaults:
+  - _self_
+  - data: GOLF_dataloader.yaml
+  - trainer: default_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization_neural.yaml
+  - model: dimenetplusplus_oc.yaml
+  - logger: wandb_logger.yaml
+  - actor: single_actor.yaml
+  - surrogate_oracle: dataset_oracle.yaml
+  - genuine_oracle: dataset_genuine_oracle.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 43
+

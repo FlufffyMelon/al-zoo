@@ -1,0 +1,6 @@
+_target_: GOLF.GOLF_actor.EnsembleOfActors
+
+nnp: ${model}
+forces_norm_limit: ${forces_norm_limit}
+devices: [0, 1, 2, 3]
+# devices: [0, 1]

@@ -1,0 +1,42 @@
+job_type: train_baseline
+
+# Global parameters
+max_epochs_num: 250
+batch_size: 64
+eval_batch_size: 32
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: nabla-large-train
+exp_name: baseline_dimenetplusplus_deep_evidential_train_large
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/train_large_fn10.lmdb
+eval_db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# Checkpoint parameters
+load_baseline: null
+# load_trainer: null
+load_trainer: ${hydra:runtime.cwd}/../../results/baseline_dimenetplusplus_deep_evidential_train_large_2026_05_01_09_01_50_42/full_cp_epoch_250
+remap: True
+full_checkpoint_freq: 50
+light_checkpoint_freq: 10
+
+defaults:
+  - _self_
+  - data: baseline_dataloader.yaml
+  - trainer: deep_evidential_trainer.yaml
+  - model: dimenetplusplus_deep_evidential.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_deep_evidential
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42
+

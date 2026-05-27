@@ -1,0 +1,24 @@
+_target_: GOLF.uncertainty.surrogate_oracles.CatBoostOracle
+
+noise_interpolation_factor: 0.0
+tau: 0.9
+
+threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.StepDependentQuantileThreshold
+  step_bins: [[0,1],[1,5],[5,20],[20,50],[50,1000000000]]
+  quantile: 0.9
+
+catboost_model_path: null
+catboost_params:
+  depth: 7
+  learning_rate: 0.012083751399057673
+  iterations: 1600
+  l2_leaf_reg: 0.013948651335659996
+  subsample: 0.6785271156375882
+  min_data_in_leaf: 20
+  bootstrap_type: Bernoulli
+
+checkpoint:
+  # - /mnt/5tb/tsypin/GOLF-pyg/checkpoints/GOLF_nablaDFT_baseline/neural_oracle_ema_0.95.pt
+  - /home/jovyan/semenchuk/GOLF-pyg/checkpoints/dimenet-integrated-pretrain/full_cp_epoch_100_neural_oracle
+remap: True

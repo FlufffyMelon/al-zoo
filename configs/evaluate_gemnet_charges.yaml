@@ -1,0 +1,47 @@
+job_type: evaluate
+
+# Global parameters
+batch_size: 5 # number of conformations to evaluate in parallel
+evaluate_initial_conformations: false # set to true to evaluate initial conformations
+conf_number: -1 # all conformations
+forces_norm_limit: 10.0
+resume: false
+subtract_atomization_energy: false
+eval_early_stop_steps: [] # list of optimization steps to evaluate conformations
+verbose: true
+
+# logging parameters
+project_name: gemnet-GOLF-evaluation
+exp_name: gemnet-baseline-charges
+logging_tcp_client: false
+
+# Paths
+db_path: ${hydra:runtime.cwd}/data/test_psi4_optimization_trajectories_succcharges.lmdb
+checkpoint_path: /mnt/2tb/khrabrov/models/GOLF-pyg/baseline_gemnet_chrages_spice_2025_09_16_12_19_57_42/
+agent_path: ${checkpoint_path}/full_cp_iter_80_nnp
+evaluation_config_path: ${checkpoint_path}/evaluation_config.json
+evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
+results_db_path: ${checkpoint_path}/results.lmdb
+
+# Server parameters
+redis_host: localhost
+redis_port: 8848
+
+defaults:
+  - _self_
+  - env: optimization_env.yaml
+  - policy: lbfgs_evaluate.yaml
+  - model: gemnet_oc_charges.yaml
+  - actor: single_actor.yaml
+  - surrogate_oracle: neural_oracle.yaml
+  - genuine_oracle: dft_oracle.yaml
+
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

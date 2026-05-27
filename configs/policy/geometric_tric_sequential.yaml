@@ -1,0 +1,41 @@
+policy:
+  _target_: GOLF.optim.conformation_optimizers.GeomeTRICConformationOptimizerSequential
+  n_parallel: ${batch_size}
+  coordsys: tric
+  max_internal_iters_per_act: 1
+  grad_threshold: ${epsilon} # 1e-5
+  geometric_log_level: WARNING
+  use_geometric_convergence: false
+  trust: 0.1
+  tmax: 0.3
+  tmin: 1.0e-6
+  maxiter: 10000
+  convergence_energy: 1e-6
+  convergence_grms: null
+  convergence_gmax: null
+  convergence_drms: 1.2e-3
+  convergence_dmax: 1.8e-3
+  hessian_epsilon: 1.0e-5
+  profile_geometric: false
+  profile_every: 1
+
+eval_policy:
+  _target_: GOLF.optim.conformation_optimizers.GeomeTRICConformationOptimizerSequential
+  n_parallel: ${eval_batch_size}
+  coordsys: tric
+  max_internal_iters_per_act: 1
+  grad_threshold: ${epsilon} # 1e-5
+  geometric_log_level: WARNING
+  use_geometric_convergence: false
+  trust: 0.1
+  tmax: 0.3
+  tmin: 1.0e-6
+  maxiter: 10000
+  convergence_energy: 1e-6
+  convergence_grms: null
+  convergence_gmax: null
+  convergence_drms: 1.2e-3
+  convergence_dmax: 1.8e-3
+  hessian_epsilon: 1.0e-5
+  profile_geometric: false
+  profile_every: 1

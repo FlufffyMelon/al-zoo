@@ -1,0 +1,66 @@
+job_type: GOLF
+
+# Global parameters
+max_epochs_num: 200
+max_total_conformations: 10000
+num_epochs_per_update: 2
+num_training_episodes_per_update: 100
+batch_size: 64
+reset_optimizer_per_cycle: true # Reset optimizer state (momentum, etc.) every cycle
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 12
+
+# Logging parameters
+project_name: GOLF-nablaDFT-dimenet-ICML
+exp_name: GOLF-dimenet-neural
+
+# Dataloader paths
+# db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/train_medium.lmdb
+# eval_db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/test_trajectories_initial.lmdb
+# log_dir: /home/jovyan/tsypin/GOLF-pyg/results
+
+db_path: /home/tsypin/data/train_medium.lmdb
+eval_db_path: /home/tsypin/data/test_trajectories_initial.lmdb
+log_dir: /home/tsypin/GOLF-pyg/results
+
+# Checkpoint parameters
+load_baseline:
+  - /home/tsypin/GOLF-pyg/checkpoints/GOLF_nablaDFT_baseline/full_cp_iter_500_nnp
+load_trainer: null
+# load_trainer: /home/tsypin/GOLF-pyg/checkpoints/GOLF_nablaDFT_baseline/full_cp_iter_500
+remap: True
+full_checkpoint_freq: 1
+light_checkpoint_freq: 1
+
+# Server parameters
+# redis_host: 10.233.30.252
+# redis_port: 6380
+
+redis_host: 0.0.0.0
+redis_port: 6381
+
+defaults:
+  - _self_
+  - data: GOLF_dataloader.yaml
+  - trainer: warmup_constant_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization_neural.yaml
+  - model: dimenetplusplus_oc.yaml
+  - logger: wandb_logger.yaml
+  - actor: single_actor.yaml
+  - surrogate_oracle: neural_oracle.yaml
+  - genuine_oracle: dft_oracle.yaml
+  - calibration: neural_oracle_calibration.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 43

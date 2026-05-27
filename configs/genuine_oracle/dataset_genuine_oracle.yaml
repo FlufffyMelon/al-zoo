@@ -1,0 +1,31 @@
+train_genuine_oracle:
+  _target_: GOLF.env.DatasetGenuineOracle
+
+  basic_env:
+    _target_: GOLF.env.BasicEnv
+    db_path: ${genuine_db_path}
+    n_parallel: 1
+    timelimit: 1
+    energy_scale: 1.0
+    force_scale: 1.0
+    shuffle: true
+    rank: ${to_int:${oc.env:RANK}}
+    world_size: ${to_int:${oc.env:WORLD_SIZE}}
+    seed: ${seed}
+
+  sample_with_replacement: false
+  verbose: false
+
+eval_genuine_oracle:
+  _target_: GOLF.env.DFTOracle
+
+  redis_conn:
+      _target_: redis.Redis
+      host: ${redis_host}
+      port: ${redis_port}
+  atomrefs:
+      _target_: torch.tensor
+      data: [0.0, -0.5024932583661139, 0.0, 0.0, 0.0, 0.0, -37.79809934247253, -54.522414832380626, -74.97667809850873, -99.61446950401614, 0.0, 0.0, 0.0, 0.0, 0.0, -341.13941895023964, -397.9719278356063, -459.98864965660516, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2573.8571719614743, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -297.7564286148722]
+  verbose: false
+  wait_data_timeout: 3600
+

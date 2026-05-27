@@ -1,0 +1,9 @@
+_target_: GOLF.env.BasicEnv
+
+db_path: ${db_path}
+n_parallel: ${batch_size}
+timelimit: 200
+energy_scale: 1.0
+force_scale: 1.0
+shuffle: true
+seed: ${seed}

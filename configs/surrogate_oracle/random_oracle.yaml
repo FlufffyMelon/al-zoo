@@ -1,0 +1,3 @@
+_target_: GOLF.uncertainty.surrogate_oracles.RandomOracle
+
+verbose: false

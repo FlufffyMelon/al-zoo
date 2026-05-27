@@ -1,0 +1,36 @@
+# Global parameters
+max_epochs_num: 500
+batch_size: 96
+eval_batch_size: 16
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: GOLF-pyg-baseline-DDP
+exp_name: baseline_dimenetplusplus_train_medium
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/tsypin/data/train_medium.lmdb
+eval_db_path: ${hydra:runtime.cwd}/tsypin/data/test_trajectories_initial.lmdb
+log_dir: ${hydra:runtime.cwd}/tsypin/GOLF-pyg/results
+
+# Checkpoint parameters
+load_baseline: null
+load_trainer: null
+full_checkpoint_freq: 100
+light_checkpoint_freq: 10
+
+defaults:
+  - _self_
+  - data: dataloader.yaml
+  - trainer: trainer_lr5e-4.yaml
+  - model: dimenetplusplus_oc.yaml
+  - logger: wandb_logger.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

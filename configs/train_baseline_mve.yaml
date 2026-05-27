@@ -1,0 +1,40 @@
+job_type: train_baseline
+
+# Global parameters
+max_epochs_num: 500
+batch_size: 32
+eval_batch_size: 16
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: GOLF-pyg-baseline-MVE
+exp_name: mve_dimenetplusplus_train_medium
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/train_medium.lmdb
+eval_db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# Checkpoint parameters
+load_baseline: null
+#   - ${hydra:runtime.cwd}/../../checkpoints/dimenet-baseline-train-medium/dimenet_baseline_train_medium
+load_trainer: null
+full_checkpoint_freq: 100
+light_checkpoint_freq: 10
+
+defaults:
+  - _self_
+  - data: baseline_dataloader.yaml
+  - trainer: mve_trainer.yaml
+  - model: dimenetplusplus_mve.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

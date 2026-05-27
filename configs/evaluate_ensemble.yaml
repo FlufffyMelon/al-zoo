@@ -1,0 +1,52 @@
+job_type: evaluate
+
+# Global parameters
+batch_size: 32 # number of conformations to evaluate in parallel
+evaluate_initial_conformations: false # set to true to evaluate initial conformations
+conf_number: -1 # all conformations
+forces_norm_limit: 10.0
+resume: false
+subtract_atomization_energy: false
+eval_early_stop_steps: [] # list of optimization steps to evaluate conformations
+verbose: false
+
+# logging parameters
+project_name: dimenet-GOLF-evaluation
+exp_name: dimenet-GOLF-ensemble-short
+logging_tcp_client: false
+
+# Paths
+db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
+checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/dimenet-GOLF-ensemble-short-1k
+agent_path:
+  - ${checkpoint_path}/full_cp_epoch_50_nnp_1
+  - ${checkpoint_path}/full_cp_epoch_50_nnp_2
+  - ${checkpoint_path}/full_cp_epoch_50_nnp_3
+  - ${checkpoint_path}/full_cp_epoch_50_nnp_4
+remap: False
+evaluation_config_path: ${checkpoint_path}/evaluation_config.json
+evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
+results_db_path: ${checkpoint_path}/results.lmdb
+
+# Server parameters
+redis_host: 10.233.30.252
+redis_port: 6380
+
+defaults:
+  - _self_
+  - env: optimization_env.yaml
+  - policy: lbfgs_evaluate.yaml
+  - model: dimenetplusplus_oc.yaml
+  - actor: ensemble.yaml
+
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+atomrefs: [0.0, -0.5024932583661139, 0.0, 0.0, 0.0, 0.0, -37.79809934247253, -54.522414832380626, -74.97667809850873, -99.61446950401614, 0.0, 0.0, 0.0, 0.0, 0.0, -341.13941895023964, -397.9719278356063, -459.98864965660516, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2573.8571719614743, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -297.7564286148722]
+
+seed: 44

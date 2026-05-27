@@ -1,0 +1,1098 @@
+import glob
+import os
+import time
+from typing import Any, Dict, List, Optional
+import numpy as np
+import json
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.nn.functional import l1_loss
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch_geometric.data import Batch
+from torch_geometric.loader import DataLoader
+
+from GOLF.data.GOLF_dataset import GOLFDataset
+from GOLF.uncertainty.surrogate_oracles import NeuralOracle, RdkitOracle
+from GOLF.logger import Logger
+from GOLF.utils import load_checkpoint_with_remapping
+from GOLF.utils.schedulers import is_resettable_scheduler, is_resettable_scheduler_class
+
+
+class GOLFTrainer:
+    """
+    A trainer class for Distributed Data Parallel (DDP) training of
+    a policy model that predicts molecular energy and forces.
+    """
+
+    def __init__(
+        self,
+        nnp: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
+        energy_loss: torch.nn.Module,
+        force_loss: torch.nn.Module,
+        energy_loss_coef: float,
+        force_loss_coef: float,
+        batch_size: int,
+        clip_value: float,
+        onecycle_steps_per_epoch: Optional[int] = None,
+        onecycle_epochs: Optional[int] = None,
+        resettable_steps_per_cycle: Optional[int] = None,
+    ) -> None:
+        """
+        Args:
+            nnp (nn.Module): Encapsulates the neural network model
+            optimizer (torch.optim.Optimizer): Optimizer for the model
+            lr_scheduler (torch.optim.lr_scheduler.LRScheduler): Learning rate scheduler
+            energy_loss (torch.nn.Module): Energy loss function
+            force_loss (torch.nn.Module): Force loss function
+            energy_loss_coef (float): Coefficient for energy loss
+            force_loss_coef (float): Coefficient for force loss
+            batch_size (int): Batch size for training
+            clip_value (float): Value to clip gradients
+            onecycle_steps_per_epoch (int, optional): Steps per epoch for OneCycleLR
+            onecycle_epochs (int, optional): Total epochs for OneCycleLR
+            resettable_steps_per_cycle (int, optional): Steps per cycle for resettable schedulers
+        """
+        self.local_rank = int(os.environ["LOCAL_RANK"])
+        self.world_size = dist.get_world_size()
+
+        # Wrap nnp in DDP
+        self.nnp = DDP(
+            nnp.to(self.local_rank),
+            device_ids=[self.local_rank],
+            output_device=self.local_rank,
+            # gradient_as_bucket_view=True,
+            gradient_as_bucket_view=False,  # Changed from True to False to fix stride mismatch warning
+        )
+
+        self.optimizer = optimizer(self.nnp.parameters())
+
+        # Construct scheduler based on type
+        if lr_scheduler.func is torch.optim.lr_scheduler.OneCycleLR:
+            assert onecycle_steps_per_epoch and onecycle_epochs, (
+                "OneCycleLR requires steps_per_epoch and epochs"
+            )
+            self.lr_scheduler = lr_scheduler(
+                self.optimizer,
+                steps_per_epoch=onecycle_steps_per_epoch,
+                epochs=onecycle_epochs,
+            )
+        elif is_resettable_scheduler_class(lr_scheduler.func):
+            assert resettable_steps_per_cycle, (
+                f"{lr_scheduler.func.__name__} requires resettable_steps_per_cycle"
+            )
+            self.lr_scheduler = lr_scheduler(
+                self.optimizer, steps_per_cycle=resettable_steps_per_cycle
+            )
+        else:
+            self.lr_scheduler = lr_scheduler(self.optimizer)
+
+        self.energy_loss = energy_loss
+        self.force_loss = force_loss
+        self.energy_loss_coef = energy_loss_coef
+        self.force_loss_coef = force_loss_coef
+        self.batch_size = batch_size
+        self.clip_value = clip_value
+        self.total_it = 0
+
+    def _is_per_batch_scheduler(self) -> bool:
+        """Check if scheduler should be stepped per-batch (not per-epoch)."""
+        return isinstance(
+            self.lr_scheduler, torch.optim.lr_scheduler.OneCycleLR
+        ) or is_resettable_scheduler(self.lr_scheduler)
+
+    def step_scheduler(self, metrics: Dict = None) -> None:
+        """Step the LR scheduler (called once per epoch). Per-batch schedulers are stepped in update()."""
+        if self._is_per_batch_scheduler():
+            return
+        if isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+            self.lr_scheduler.step(metrics.get("eval/loss"))
+        else:
+            self.lr_scheduler.step()
+
+    def reset_for_new_cycle(
+        self, steps_per_cycle: int = None, reset_optimizer: bool = False
+    ) -> None:
+        """Reset scheduler and optionally optimizer for a new data collection cycle."""
+        if reset_optimizer:
+            # Reset optimizer state while preserving param_groups config
+            for group in self.optimizer.param_groups:
+                for p in group["params"]:
+                    self.optimizer.state[p] = {}
+            if self.local_rank == 0:
+                print("[GOLFTrainer] Reset optimizer state")
+
+        if is_resettable_scheduler(self.lr_scheduler):
+            self.lr_scheduler.reset(steps_per_cycle=steps_per_cycle)
+            if self.local_rank == 0:
+                print(
+                    f"[GOLFTrainer] Reset scheduler. LR: {self.optimizer.param_groups[0]['lr']:.2e}"
+                )
+
+    def update(self, batch: Batch) -> Dict[str, float]:
+        metrics = {}
+
+        batch = batch.to(self.local_rank)
+
+        # Forward pass
+        output = self.nnp(batch, train=True)
+        predicted_energy = output["energy"]
+        predicted_forces = output["forces"]
+
+        # Create additional_outputs dict to the loss functions
+        additional_energy_outputs = {
+            k: v for k, v in output.items() if k in ["energy_variance"]
+        }
+        # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
+        additional_force_outputs = {
+            k: v for k, v in output.items() if k in ["forces_variance", "nu", "alpha", "beta"]
+        }
+
+        # Compute losses
+        # energy_loss_value = self.energy_loss(predicted_energy, batch.energy, batch.batch, **additional_energy_outputs)
+        energy_loss_value = self.energy_loss(
+            predicted_energy, batch.energy, batch.batch, **additional_energy_outputs
+        )
+        force_loss_value = self.force_loss(
+            predicted_forces, batch.forces, batch.batch, **additional_force_outputs
+        )
+
+        total_loss = (
+            self.force_loss_coef * force_loss_value
+            + self.energy_loss_coef * energy_loss_value
+        )
+
+        # Backprop
+        self.optimizer.zero_grad()
+        total_loss.backward()
+
+        # Clip gradients
+        grad_norm = nn.utils.clip_grad_norm_(self.nnp.parameters(), self.clip_value)
+
+        # Update
+        self.optimizer.step()
+
+        # Per-batch scheduler step
+        if self._is_per_batch_scheduler():
+            self.lr_scheduler.step()
+
+        # Distributed metric reduction
+        with torch.no_grad():
+            energy_mae_value = l1_loss(predicted_energy, batch.energy, reduction="mean")
+            force_mae_value = l1_loss(predicted_forces, batch.forces, reduction="mean")
+            for t in [
+                total_loss,
+                energy_loss_value,
+                force_loss_value,
+                grad_norm,
+                energy_mae_value,
+                force_mae_value,
+            ]:
+                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+
+            # Reduce energy and forces variance
+            if "energy_variance" in output.keys():
+                # Ensure energy_variance is on the correct device
+                # energy_variance = output["energy_variance"].to(self.local_rank)
+                energy_variance = output["energy_variance"].mean()
+                dist.all_reduce(energy_variance, op=dist.ReduceOp.SUM)
+            if "forces_variance" in output.keys():
+                # Ensure forces_variance is on the correct device
+                # forces_variance = output["forces_variance"].to(self.local_rank)
+                forces_variance = output["forces_variance"].mean()
+                dist.all_reduce(forces_variance, op=dist.ReduceOp.SUM)
+
+            # Reduce Deep Evidential parameters
+            if "nu" in output.keys():
+                nu_mean = output["nu"].mean()
+                dist.all_reduce(nu_mean, op=dist.ReduceOp.SUM)
+            if "alpha" in output.keys():
+                alpha_mean = output["alpha"].mean()
+                dist.all_reduce(alpha_mean, op=dist.ReduceOp.SUM)
+            if "beta" in output.keys():
+                beta_mean = output["beta"].mean()
+                dist.all_reduce(beta_mean, op=dist.ReduceOp.SUM)
+
+        # Increase iteration count
+        self.total_it += 1
+
+        # Log metrics
+        metrics["Total_training_steps"] = self.total_it
+        metrics["train/loss"] = total_loss.item() / self.world_size
+        metrics["train/energy_loss"] = energy_loss_value.item() / self.world_size
+        metrics["train/energy_loss_MAE"] = energy_mae_value.item() / self.world_size
+        metrics["train/force_loss"] = force_loss_value.item() / self.world_size
+        metrics["train/force_loss_MAE"] = force_mae_value.item() / self.world_size
+        metrics["grad_norm"] = grad_norm.item() / self.world_size
+        metrics["lr"] = self.optimizer.param_groups[0]["lr"]
+
+        # Log the mean of the predicted variance if it exists
+        if "energy_variance" in output.keys():
+            metrics["train/energy_variance"] = energy_variance.item() / self.world_size
+        if "forces_variance" in output.keys():
+            metrics["train/forces_variance"] = forces_variance.item() / self.world_size
+
+        # Log Deep Evidential parameters if they exist
+        if "nu" in output.keys():
+            metrics["train/nu"] = nu_mean.item() / self.world_size
+        if "alpha" in output.keys():
+            metrics["train/alpha"] = alpha_mean.item() / self.world_size
+        if "beta" in output.keys():
+            metrics["train/beta"] = beta_mean.item() / self.world_size
+            # Also log computed uncertainties
+            alpha_val = output["alpha"].mean()
+            beta_val = output["beta"].mean()
+            nu_val = output["nu"].mean()
+            aleatoric = (beta_val / (alpha_val - 1 + 1e-8)).item()
+            epistemic = (beta_val / (nu_val * (alpha_val - 1) + 1e-8)).item()
+            metrics["train/aleatoric_uncertainty"] = aleatoric
+            metrics["train/epistemic_uncertainty"] = epistemic
+
+        return metrics
+
+    def eval(self, dataloader: Any) -> Dict[str, float]:
+        self.nnp.eval()
+
+        # Initialize accumulators for sums we will reduce across ranks
+        total_loss_sum = torch.zeros(1, device=self.local_rank)
+        energy_loss_sum = torch.zeros(1, device=self.local_rank)
+        force_loss_sum = torch.zeros(1, device=self.local_rank)
+        energy_mae_sum = torch.zeros(1, device=self.local_rank)
+        force_mae_sum = torch.zeros(1, device=self.local_rank)
+        energy_variance_sum = torch.zeros(1, device=self.local_rank)
+        forces_variance_sum = torch.zeros(1, device=self.local_rank)
+        # Deep Evidential accumulators
+        nu_sum = torch.zeros(1, device=self.local_rank)
+        alpha_sum = torch.zeros(1, device=self.local_rank)
+        beta_sum = torch.zeros(1, device=self.local_rank)
+        has_evidential = False
+
+        # RLL accumulators (force calibration). See GOLF/train.py docstring in
+        # the RLL block below for the derivation. Only populated when the model
+        # emits "forces_variance" (MVE path), otherwise stay at zero and unused.
+        rll_log_var_sum = torch.zeros(1, device=self.local_rank)
+        rll_log_err_sq_sum = torch.zeros(1, device=self.local_rank)
+        rll_err_over_var_sum = torch.zeros(1, device=self.local_rank)
+        rll_err_sq_sum = torch.zeros(1, device=self.local_rank)
+
+        # Counters for properly averaging
+        #   - total_molecule_count: how many molecules (for energies)
+        #   - total_atom_count: how many atoms (for forces)
+        total_molecule_count = torch.zeros(1, device=self.local_rank)
+        total_atom_count = torch.zeros(1, device=self.local_rank)
+
+        # for batch in dataloader.sample_epoch(epoch=0, shuffle=False):
+        for batch in dataloader:
+            batch = batch.to(self.local_rank)
+            batch_size = batch.batch_size
+            num_atoms_this_batch = batch.num_nodes
+
+            output = self.nnp(batch, train=True)
+            predicted_energy = output["energy"]
+            predicted_forces = output["forces"]
+
+            # Create additional_outputs dict to the loss functions
+            additional_energy_outputs = {
+                k: v for k, v in output.items() if k in ["energy_variance"]
+            }
+            # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
+            additional_force_outputs = {
+                k: v for k, v in output.items() if k in ["forces_variance", "nu", "alpha", "beta"]
+            }
+
+            with torch.no_grad():
+                energy_loss = self.energy_loss(
+                    predicted_energy,
+                    batch.energy,
+                    batch.batch,
+                    **additional_energy_outputs,
+                )
+                force_loss = self.force_loss(
+                    predicted_forces,
+                    batch.forces,
+                    batch.batch,
+                    **additional_force_outputs,
+                )
+
+                # Scale the losses
+                energy_loss *= batch_size
+                if "Moleculewise" in type(self.force_loss.loss).__name__:
+                    force_loss *= batch_size
+                elif "Atomwise" in type(self.force_loss.loss).__name__:
+                    force_loss *= num_atoms_this_batch
+                total_loss = (
+                    self.force_loss_coef * force_loss
+                    + self.energy_loss_coef * energy_loss
+                )
+
+                # Accumulate into global sums
+                total_loss_sum += total_loss
+                energy_loss_sum += energy_loss
+                force_loss_sum += force_loss
+                energy_mae_sum += l1_loss(
+                    predicted_energy, batch.energy, reduction="sum"
+                )
+                force_mae_sum += (
+                    l1_loss(predicted_forces, batch.forces, reduction="sum") / 3
+                )  # divide by 3 acount for 3D forces
+
+                # Reduce energy and forces variance
+                if "energy_variance" in output.keys():
+                    # Ensure energy_variance is on the correct device
+                    # energy_variance = output["energy_variance"].to(self.local_rank)
+                    energy_variance = output["energy_variance"].mean()
+                    energy_variance_sum += energy_variance
+                if "forces_variance" in output.keys():
+                    # Ensure forces_variance is on the correct device
+                    # forces_variance = output["forces_variance"].to(self.local_rank)
+                    forces_variance = output["forces_variance"].mean()
+                    forces_variance_sum += forces_variance
+
+                    # RLL running sums (per-atom). Δy²(A) = ‖f_pred − f_true‖²
+                    # and σ²(A) = forces_variance[A] are the same quantities
+                    # NLLLossMVE uses in GOLF/models/losses.py:191-193, so the
+                    # resulting RLL is directly comparable to eval/force_loss.
+                    atom_err_sq = (
+                        (predicted_forces - batch.forces).pow(2).sum(dim=1)
+                    )  # [num_atoms]
+                    atom_var = torch.clamp(output["forces_variance"], min=1e-8)
+                    atom_err_sq_clamped = torch.clamp(atom_err_sq, min=1e-8)
+                    rll_log_var_sum += torch.log(atom_var).sum()
+                    rll_log_err_sq_sum += torch.log(atom_err_sq_clamped).sum()
+                    rll_err_over_var_sum += (atom_err_sq / atom_var).sum()
+                    rll_err_sq_sum += atom_err_sq.sum()
+
+                # Accumulate Deep Evidential parameters
+                if "nu" in output.keys():
+                    has_evidential = True
+                    nu_sum += output["nu"].mean()
+                    alpha_sum += output["alpha"].mean()
+                    beta_sum += output["beta"].mean()
+
+            # Update the counts
+            total_molecule_count += batch_size
+            total_atom_count += num_atoms_this_batch
+
+        # Use DDP all_reduce to aggregate across ranks
+        for tensor in [
+            total_loss_sum,
+            energy_loss_sum,
+            force_loss_sum,
+            energy_mae_sum,
+            force_mae_sum,
+            total_molecule_count,
+            total_atom_count,
+        ]:
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+
+        metrics = {}
+
+        # Reduce energy and forces variance if exists
+        if "energy_variance" in output.keys():
+            dist.all_reduce(energy_variance_sum, op=dist.ReduceOp.SUM)
+            # Average MAEs
+            avg_energy_variance = energy_variance_sum.item() / total_molecule_count
+            metrics.update({"eval/energy_variance": avg_energy_variance.item()})
+        if "forces_variance" in output.keys():
+            dist.all_reduce(forces_variance_sum, op=dist.ReduceOp.SUM)
+            avg_force_variance = forces_variance_sum.item() / total_atom_count
+            metrics.update({"eval/force_variance": avg_force_variance.item()})
+
+            # Relative log-likelihood (Rasmussen & Williams style, normalized).
+            # RLL = 100% * [ΣNLL(σ) − ΣNLL(RMSE)] / [ΣNLL(|Δy|) − ΣNLL(RMSE)].
+            # Expanded with Σ Δy²(A) = N·MSE and dropping the 0.5·log(2π)
+            # constants (they cancel in num/den), the metric reduces to five
+            # globally-summed scalars already accumulated above.
+            for t in (
+                rll_log_var_sum,
+                rll_log_err_sq_sum,
+                rll_err_over_var_sum,
+                rll_err_sq_sum,
+            ):
+                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+            N = total_atom_count  # already all_reduced above
+            mse = rll_err_sq_sum / N
+            log_mse = torch.log(torch.clamp(mse, min=1e-8))
+            numerator = (
+                0.5 * rll_log_var_sum
+                - 0.5 * N * log_mse
+                + 0.5 * rll_err_over_var_sum
+                - 0.5 * N
+            )
+            denominator = 0.5 * rll_log_err_sq_sum - 0.5 * N * log_mse
+            rll = 100.0 * numerator / denominator
+            metrics.update({"eval/force_rll": rll.item()})
+
+        total_molecule_count = total_molecule_count.item()
+        total_atom_count = total_atom_count.item()
+
+        # Average losses
+        avg_loss = total_loss_sum.item() / total_molecule_count
+        avg_energy_loss = energy_loss_sum.item() / total_molecule_count
+        if (
+            "Moleculewise" in type(self.force_loss.loss).__name__
+            or "NLL" in type(self.force_loss.loss).__name__
+        ):
+            avg_force_loss = force_loss_sum.item() / total_molecule_count
+        elif "Atomwise" in type(self.force_loss.loss).__name__:
+            avg_force_loss = force_loss_sum.item() / total_atom_count
+
+        # Average MAEs
+        avg_energy_mae = energy_mae_sum.item() / total_molecule_count
+        avg_force_mae = force_mae_sum.item() / total_atom_count
+
+        metrics.update(
+            {
+                "eval/loss": avg_loss,
+                "eval/energy_loss": avg_energy_loss,
+                "eval/energy_mae": avg_energy_mae,
+                "eval/force_loss": avg_force_loss,
+                "eval/force_mae": avg_force_mae,
+            }
+        )
+
+        # Log Deep Evidential parameters if they exist
+        if has_evidential:
+            num_batches = len(dataloader)
+            avg_nu = nu_sum.item() / num_batches
+            avg_alpha = alpha_sum.item() / num_batches
+            avg_beta = beta_sum.item() / num_batches
+            metrics["eval/nu"] = avg_nu
+            metrics["eval/alpha"] = avg_alpha
+            metrics["eval/beta"] = avg_beta
+            # Compute uncertainties
+            aleatoric = avg_beta / (avg_alpha - 1 + 1e-8)
+            epistemic = avg_beta / (avg_nu * (avg_alpha - 1) + 1e-8)
+            metrics["eval/aleatoric_uncertainty"] = aleatoric
+            metrics["eval/epistemic_uncertainty"] = epistemic
+
+        self.nnp.train()
+        return metrics
+
+    def save(self, filename: str) -> None:
+        self.light_save(filename)
+        torch.save(self.optimizer.state_dict(), f"{filename}_optimizer")
+        torch.save(self.lr_scheduler.state_dict(), f"{filename}_lr_scheduler")
+
+    def light_save(self, filename: str) -> None:
+        torch.save(self.nnp.module.state_dict(), f"{filename}_nnp")
+
+    def load(self, filename: str) -> None:
+        self.optimizer.load_state_dict(
+            torch.load(f"{filename}_optimizer", map_location=f"cuda:{self.local_rank}")
+        )
+        self.lr_scheduler.load_state_dict(
+            torch.load(
+                f"{filename}_lr_scheduler", map_location=f"cuda:{self.local_rank}"
+            )
+        )
+        # Capturable gradient requirement for certain GPUs and HPC setups
+        self.optimizer.param_groups[0]["capturable"] = True
+
+
+class GOLFEnsambleTrainer:
+    """
+    A trainer class for Distributed Data Parallel (DDP) training of
+    a policy model that predicts molecular energy and forces.
+    """
+
+    def __init__(
+        self,
+        nnp: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
+        energy_loss: torch.nn.Module,
+        force_loss: torch.nn.Module,
+        energy_loss_coef: float,
+        force_loss_coef: float,
+        batch_size: int,
+        clip_value: float,
+        onecycle_steps_per_epoch: Optional[int] = None,
+        onecycle_epochs: Optional[int] = None,
+        resettable_steps_per_cycle: Optional[int] = None,
+    ) -> None:
+        """
+        Args:
+            nnp (nn.Module): Encapsulates the neural network model
+            optimizer (torch.optim.Optimizer): Optimizer for the model
+            lr_scheduler (torch.optim.lr_scheduler.LRScheduler): Learning rate scheduler
+            energy_loss (torch.nn.Module): Energy loss function
+            force_loss (torch.nn.Module): Force loss function
+            energy_loss_coef (float): Coefficient for energy loss
+            force_loss_coef (float): Coefficient for force loss
+            batch_size (int): Batch size for training
+            clip_value (float): Value to clip gradients
+            resettable_steps_per_cycle (int, optional): Steps per cycle for resettable schedulers
+        """
+        self.nnp = nnp  # EnsembleOfActors
+        self.devices = nnp.devices
+        for device in self.devices:
+            if not torch.cuda.is_available() or device >= torch.cuda.device_count():
+                raise RuntimeError(f"Device {device} is not available")
+
+        self.optimizers = [optimizer(params=nnp.parameters()) for nnp in self.nnp.nnp]
+
+        # Construct scheduler based on type
+        if lr_scheduler.func is torch.optim.lr_scheduler.OneCycleLR:
+            assert onecycle_steps_per_epoch and onecycle_epochs, (
+                "OneCycleLR requires steps_per_epoch and epochs"
+            )
+            self.lr_schedulers = [
+                lr_scheduler(
+                    optim,
+                    steps_per_epoch=onecycle_steps_per_epoch,
+                    epochs=onecycle_epochs,
+                )
+                for optim in self.optimizers
+            ]
+        elif is_resettable_scheduler_class(lr_scheduler.func):
+            assert resettable_steps_per_cycle, (
+                f"{lr_scheduler.func.__name__} requires resettable_steps_per_cycle"
+            )
+            self.lr_schedulers = [
+                lr_scheduler(optim, steps_per_cycle=resettable_steps_per_cycle)
+                for optim in self.optimizers
+            ]
+        else:
+            self.lr_schedulers = [lr_scheduler(optim) for optim in self.optimizers]
+
+        self.energy_loss = energy_loss
+        self.force_loss = force_loss
+        self.energy_loss_coef = energy_loss_coef
+        self.force_loss_coef = force_loss_coef
+        self.batch_size = batch_size
+        self.clip_value = clip_value
+        self.total_it = 0
+
+    def _is_per_batch_scheduler(self) -> bool:
+        """Check if scheduler should be stepped per-batch (not per-epoch)."""
+        return isinstance(
+            self.lr_schedulers[0], torch.optim.lr_scheduler.OneCycleLR
+        ) or is_resettable_scheduler(self.lr_schedulers[0])
+
+    def step_scheduler(self, metrics: Dict = None) -> None:
+        """Step the LR schedulers (called once per epoch). Per-batch schedulers are stepped in update()."""
+        if self._is_per_batch_scheduler():
+            return
+        if isinstance(
+            self.lr_schedulers[0], torch.optim.lr_scheduler.ReduceLROnPlateau
+        ):
+            for scheduler, metric in zip(
+                self.lr_schedulers, metrics.get("eval/losses")
+            ):
+                scheduler.step(metric)
+        else:
+            for scheduler in self.lr_schedulers:
+                scheduler.step()
+
+    def reset_for_new_cycle(
+        self, steps_per_cycle: int = None, reset_optimizer: bool = False
+    ) -> None:
+        """Reset schedulers and optionally optimizers for a new data collection cycle."""
+        if reset_optimizer:
+            for optimizer in self.optimizers:
+                for group in optimizer.param_groups:
+                    for p in group["params"]:
+                        optimizer.state[p] = {}
+            print("[GOLFEnsambleTrainer] Reset optimizer states")
+
+        if self.lr_schedulers and is_resettable_scheduler(self.lr_schedulers[0]):
+            for scheduler in self.lr_schedulers:
+                scheduler.reset(steps_per_cycle=steps_per_cycle)
+            print(
+                f"[GOLFEnsambleTrainer] Reset schedulers. LR: {self.optimizers[0].param_groups[0]['lr']:.2e}"
+            )
+
+    def _update_single_model(
+        self, model_id, model, optimizer, batch_gpu, output, train=True
+    ):
+        """Function for updating a single model"""
+        device = self.devices[model_id]
+
+        # Get predictions for this model
+        predicted_energy = output["energy"][model_id].to(device)
+        predicted_forces = output["forces"][model_id].to(device)
+
+        # Create additional_outputs dict by excluding energy and forces
+        additional_outputs = {}
+        for key, value in output.items():
+            if key not in ["energy", "forces"]:
+                if isinstance(value, list) and model_id < len(value):
+                    additional_outputs[key] = value[model_id].to(device)
+                elif isinstance(value, torch.Tensor) and model_id < value.size(0):
+                    additional_outputs[key] = value[model_id].to(device)
+
+        # Compute losses
+        energy_loss_value = self.energy_loss(predicted_energy, batch_gpu.energy)
+        force_loss_value = self.force_loss(
+            predicted_forces, batch_gpu.forces, batch_gpu.batch, **additional_outputs
+        )
+
+        total_loss = (
+            self.force_loss_coef * force_loss_value
+            + self.energy_loss_coef * energy_loss_value
+        )
+
+        # Backprop
+        optimizer.zero_grad()
+        total_loss.backward()
+
+        # Clip gradients
+        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), self.clip_value)
+
+        # Update
+        optimizer.step()
+
+        # Per-batch scheduler step (each model steps its own scheduler)
+        if self._is_per_batch_scheduler():
+            self.lr_schedulers[model_id].step()
+
+        # Calculate metrics
+        with torch.no_grad():
+            energy_mae_value = l1_loss(
+                predicted_energy, batch_gpu.energy, reduction="mean"
+            )
+            force_mae_value = l1_loss(
+                predicted_forces, batch_gpu.forces, reduction="mean"
+            )
+
+        metrics = {
+            "train/loss": total_loss.item(),
+            "train/energy_loss": energy_loss_value.item(),
+            "train/energy_loss_MAE": energy_mae_value.item(),
+            "train/force_loss": force_loss_value.item(),
+            "train/force_loss_MAE": force_mae_value.item(),
+            "grad_norm": grad_norm.item(),
+            "lr": optimizer.param_groups[0]["lr"],
+        }
+
+        # Add additional output metrics
+        for key in additional_outputs:
+            if hasattr(additional_outputs[key], "item"):
+                metrics[f"train/{key}"] = additional_outputs[key].item()
+
+        return metrics
+
+    def update(self, batch: Batch) -> Dict[str, float]:
+        for nnp in self.nnp.nnp:
+            nnp.train()
+
+        # Create GPU batches for each device to avoid errors in async calls
+        gpu_batches = {}
+        for device in set(self.devices):
+            gpu_batches[device] = batch.clone().to(device)
+
+        # Forward pass (already parallelized in EnsembleOfActors)
+        output = self.nnp(batch, train=True)
+
+        # Use ThreadPoolExecutor for parallel backpropagation
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(self.nnp.nnp)) as executor:
+            futures = [
+                executor.submit(
+                    self._update_single_model,
+                    model_id,
+                    model,
+                    self.optimizers[model_id],
+                    gpu_batches[device],
+                    output,
+                    True,
+                )
+                for model_id, (model, device) in enumerate(
+                    zip(self.nnp.nnp, self.devices)
+                )
+            ]
+            results = [f.result() for f in futures]  # Block and collect results
+
+        # Increase iteration count
+        self.total_it += 1
+
+        # Aggregate metrics from all models
+        metrics = {}
+        metrics["Total_training_steps"] = self.total_it
+
+        # Average metrics across all models
+        for key in [
+            "train/loss",
+            "train/energy_loss",
+            "train/energy_loss_MAE",
+            "train/force_loss",
+            "train/force_loss_MAE",
+            "grad_norm",
+            "lr",
+        ]:
+            metrics[key] = float(np.mean([result[key] for result in results]))
+            for id in range(len(results)):
+                metrics[f"model{id + 1}/" + key] = results[id][key]
+
+        return metrics
+
+    def _eval_single_model(self, model_id, model, batch_gpu, output):
+        """Function for evaluating a single model"""
+        device = self.devices[model_id]
+        num_atoms_this_batch = batch_gpu.num_nodes
+
+        # Get predictions for this model
+        predicted_energy = output["energy"][model_id].to(device)
+        predicted_forces = output["forces"][model_id].to(device)
+
+        # Create additional_outputs dict by excluding energy and forces
+        additional_outputs = {}
+        for key, value in output.items():
+            if key not in ["energy", "forces"]:
+                if isinstance(value, list) and model_id < len(value):
+                    additional_outputs[key] = value[model_id].to(device)
+                elif isinstance(value, torch.Tensor) and model_id < value.size(0):
+                    additional_outputs[key] = value[model_id].to(device)
+
+        with torch.no_grad():
+            energy_loss_value = self.energy_loss(predicted_energy, batch_gpu.energy)
+            force_loss_value = self.force_loss(
+                predicted_forces,
+                batch_gpu.forces,
+                batch_gpu.batch,
+                **additional_outputs,
+            )
+
+            # Scale the losses
+            energy_loss_value *= len(batch_gpu)
+            if "Moleculewise" in type(self.force_loss.loss).__name__:
+                force_loss_value *= len(batch_gpu)
+            elif "Atomwise" in type(self.force_loss.loss).__name__:
+                force_loss_value *= num_atoms_this_batch
+            total_loss_value = (
+                self.force_loss_coef * force_loss_value
+                + self.energy_loss_coef * energy_loss_value
+            )
+
+            energy_mae = l1_loss(predicted_energy, batch_gpu.energy, reduction="sum")
+            force_mae = l1_loss(predicted_forces, batch_gpu.forces, reduction="sum") / 3
+
+        return {
+            "total_loss": total_loss_value,
+            "energy_loss": energy_loss_value,
+            "force_loss": force_loss_value,
+            "energy_mae": energy_mae,
+            "force_mae": force_mae,
+            "molecule_count": len(batch_gpu),
+            "atom_count": num_atoms_this_batch,
+        }
+
+    def eval(self, dataloader: Any) -> Dict[str, float]:
+        for nnp in self.nnp.nnp:
+            nnp.eval()
+
+        # Initialize accumulators for sums across all models
+        total_loss_sum = np.zeros(len(self.devices))
+        energy_loss_sum = np.zeros(len(self.devices))
+        force_loss_sum = np.zeros(len(self.devices))
+        energy_mae_sum = np.zeros(len(self.devices))
+        force_mae_sum = np.zeros(len(self.devices))
+        total_molecule_count = np.zeros(len(self.devices))
+        total_atom_count = np.zeros(len(self.devices))
+
+        # for batch in dataloader.sample_epoch(epoch=0, shuffle=False):
+        for batch in dataloader:
+            # Create GPU batches for each device to avoid errors in async calls
+            gpu_batches = {}
+            for device in set(self.devices):
+                gpu_batches[device] = batch.clone().to(device)
+
+            # Forward pass (already parallelized in EnsembleOfActors)
+            output = self.nnp(batch, train=True)
+
+            # Use ThreadPoolExecutor for parallel evaluation
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=len(self.nnp.nnp)) as executor:
+                futures = [
+                    executor.submit(
+                        self._eval_single_model,
+                        model_id,
+                        model,
+                        gpu_batches[device],
+                        output,
+                    )
+                    for model_id, (model, device) in enumerate(
+                        zip(self.nnp.nnp, self.devices)
+                    )
+                ]
+                results = [f.result() for f in futures]  # Block and collect results
+
+            # Accumulate results for each model
+            for model_id, result in enumerate(results):
+                total_loss_sum[model_id] += result["total_loss"].item()
+                energy_loss_sum[model_id] += result["energy_loss"].item()
+                force_loss_sum[model_id] += result["force_loss"].item()
+                energy_mae_sum[model_id] += result["energy_mae"].item()
+                force_mae_sum[model_id] += result["force_mae"].item()
+                total_molecule_count[model_id] += result["molecule_count"]
+                total_atom_count[model_id] += result["atom_count"]
+
+        # Average losses across all models
+        avg_loss = float((total_loss_sum / total_molecule_count).mean())
+        avg_energy_loss = float((energy_loss_sum / total_molecule_count).mean())
+        if "Moleculewise" in type(self.force_loss.loss).__name__:
+            force_losses = force_loss_sum / total_molecule_count
+        elif "Atomwise" in type(self.force_loss.loss).__name__:
+            force_losses = force_loss_sum / total_atom_count
+        avg_force_loss = float(force_losses.mean())
+
+        # Average MAEs across all models
+        avg_energy_mae = float((energy_mae_sum / total_molecule_count).mean())
+        avg_force_mae = float((force_mae_sum / total_atom_count).mean())
+
+        metrics = {
+            "eval/loss": avg_loss,
+            "eval/energy_loss": avg_energy_loss,
+            "eval/energy_mae": avg_energy_mae,
+            "eval/force_loss": avg_force_loss,
+            "eval/force_mae": avg_force_mae,
+            "eval/losses": total_loss_sum / total_molecule_count,
+        }
+
+        for id in range(len(results)):
+            metrics[f"model{id + 1}/eval/loss"] = float(
+                total_loss_sum[id] / total_molecule_count[id]
+            )
+            metrics[f"model{id + 1}/eval/energy_loss"] = float(
+                energy_loss_sum[id] / total_molecule_count[id]
+            )
+            metrics[f"model{id + 1}/eval/energy_mae"] = float(
+                energy_mae_sum[id] / total_molecule_count[id]
+            )
+            metrics[f"model{id + 1}/eval/force_loss"] = float(force_losses[id])
+            metrics[f"model{id + 1}/eval/force_mae"] = float(
+                force_mae_sum[id] / total_atom_count[id]
+            )
+
+        for nnp in self.nnp.nnp:
+            nnp.train()
+        return metrics
+
+    def _save(self, id: int, filename: str) -> None:
+        self._light_save(id, filename)
+        torch.save(self.optimizers[id].state_dict(), f"{filename}_optimizer_{id + 1}")
+        torch.save(
+            self.lr_schedulers[id].state_dict(), f"{filename}_lr_scheduler_{id + 1}"
+        )
+
+    def save(self, filename: str) -> None:
+        for i in range(len(self.devices)):
+            self._save(i, filename + f"_{i + 1}")
+
+    def _light_save(self, id: int, filename: str) -> None:
+        os.makedirs(f"model_{id + 1}", exist_ok=True)
+        torch.save(self.nnp.nnp[id].state_dict(), f"{filename}_nnp_{id + 1}")
+
+    def light_save(self, filename: str) -> None:
+        for i in range(len(self.devices)):
+            self._light_save(i, filename)
+
+    def _load(self, id: int, filename: str) -> None:
+        self.light_load(id, filename)
+        self.optimizers[id].load_state_dict(
+            torch.load(f"{filename}_optimizer", map_location=f"cuda:{self.devices[id]}")
+        )
+        self.lr_schedulers[id].load_state_dict(
+            torch.load(
+                f"{filename}_lr_scheduler", map_location=f"cuda:{self.devices[id]}"
+            )
+        )
+        # Capturable gradient requirement for certain GPUs and HPC setups
+        self.optimizers[id].param_groups[0]["capturable"] = True
+
+    def load(self, filenames: List[str]) -> None:
+        for id, filename in enumerate(filenames):
+            self._load(id, filename)
+
+    def _light_load(self, id: int, filename: str) -> None:
+        load_checkpoint_with_remapping(
+            self.nnp[id], filename, map_location=f"cuda:{self.devices[id]}"
+        )
+
+    def light_load(self, filenames: List[str]) -> None:
+        for id, filename in enumerate(filenames):
+            self._light_load(id, filename)
+
+
+def _remap_metric_keys(
+    metrics: dict[str, float],
+    prefix_map: dict[str, str] | None,
+) -> dict[str, float]:
+    """Replace metric-key prefixes according to *prefix_map*.
+
+    Example: ``{"train/": "baseline_train/", "eval/": "baseline_eval/"}``
+    will turn ``"train/loss"`` into ``"baseline_train/loss"``.
+    If *prefix_map* is ``None`` the original dict is returned unchanged.
+    """
+    if not prefix_map:
+        return metrics
+    remapped: dict[str, float] = {}
+    for key, value in metrics.items():
+        new_key = key
+        for old_prefix, new_prefix in prefix_map.items():
+            if key.startswith(old_prefix):
+                new_key = new_prefix + key[len(old_prefix):]
+                break
+        remapped[new_key] = value
+    return remapped
+
+
+def update_model(
+    trainer: GOLFTrainer,
+    train_dataloader: DataLoader,
+    eval_dataloader: DataLoader,
+    logger: Logger,
+    iteration: int,
+    surrogate_oracle: Optional[NeuralOracle | RdkitOracle],
+    max_epochs: int,
+    num_epochs: int,
+    reset_optimizer: bool = False,
+    metric_prefix: dict[str, str] | None = None,
+) -> dict[str, float]:
+    """Update the model using batches from the replay buffer.
+
+    Args:
+        trainer: Trainer containing policy and optimization logic.
+        train_dataloader: Dataloader for training data.
+        eval_dataloader: Dataloader for evaluation data.
+        logger: Logger for tracking metrics and progress.
+        iteration: Current training iteration.
+        max_epochs: The total number of epochs to be performed (for display).
+        num_epochs: Number of epochs to train in this update.
+        reset_optimizer: If True, reset optimizer state at the start of each cycle.
+        metric_prefix: Optional dict mapping old key prefixes to new ones,
+            e.g. ``{"train/": "baseline_train/", "eval/": "baseline_eval/"}``.
+
+    Returns:
+        Training metrics including loss values, evaluation metrics, and timing information.
+    """
+    local_rank = int(os.environ["LOCAL_RANK"])
+    metrics: dict[str, float] = {}
+
+    # Reset scheduler (no-op for non-resettable) and optionally optimizer
+    trainer.reset_for_new_cycle(
+        steps_per_cycle=num_epochs * len(train_dataloader),
+        reset_optimizer=reset_optimizer,
+    )
+
+    if local_rank == 0:
+        epoch_start = (iteration - 1) * num_epochs + 1
+        epoch_end = iteration * num_epochs
+        print(
+            f"[update_model] Training Epochs [{epoch_start}-{epoch_end}]/{max_epochs}"
+        )
+
+    for epoch in range(num_epochs):
+        samples_processed_local = 0
+        epoch_start = time.perf_counter()
+
+        if local_rank == 0:
+            print(f"  - Starting epoch {epoch + 1}/{num_epochs}")
+
+        num_batches = len(train_dataloader)
+        for batch_index, batch in enumerate(train_dataloader):
+            # start = time.perf_counter()
+
+            samples_processed_local += batch.batch_size
+            batch_metrics = trainer.update(batch)
+            if local_rank == 0:
+                logger.log_dict(_remap_metric_keys(batch_metrics, metric_prefix))
+                if (batch_index + 1) % max(1, num_batches // 5) == 0:
+                    # Print progress every ~20% of the epoch
+                    print(f"    * Processed batch {batch_index + 1}/{num_batches}")
+
+            # print(f'One batch proccess time: {time.perf_counter() - start}')
+
+        # Update the neural oracle after every epoch
+        if surrogate_oracle is not None and isinstance(surrogate_oracle, NeuralOracle):
+            surrogate_oracle.update_model(trainer.nnp)
+
+        total_time = time.perf_counter() - epoch_start
+
+        # Log FPS
+        if dist.is_available() and dist.is_initialized():
+            samples_tensor = torch.tensor(
+                samples_processed_local, dtype=torch.long, device=local_rank
+            )
+            dist.all_reduce(samples_tensor, op=dist.ReduceOp.SUM)
+            samples_processed_global = samples_tensor.item()
+        else:
+            samples_processed_global = samples_processed_local
+
+        # Evaluate on the eval_dataloader once per epoch
+        eval_metrics = trainer.eval(eval_dataloader)
+        trainer.step_scheduler(metrics=eval_metrics)
+        if local_rank == 0:
+            metrics["train/FPS"] = samples_processed_global / total_time
+            metrics["epoch"] = (iteration - 1) * num_epochs + epoch + 1
+            metrics.update(eval_metrics)
+            remapped = _remap_metric_keys(metrics, metric_prefix)
+            logger.log_dict(remapped)
+            print(f"  - Finished epoch {epoch + 1}/{num_epochs}, metrics:")
+
+            # Create a JSON-serializable copy for printing
+            json_metrics = {}
+            for key, value in remapped.items():
+                if isinstance(value, torch.Tensor) or isinstance(value, np.ndarray):
+                    json_metrics[key] = value.tolist()
+                else:
+                    json_metrics[key] = value
+
+            print(json.dumps(json_metrics, indent=2))
+
+    return metrics
+
+
+def save_checkpoint(
+    experiment_folder: str,
+    iteration: int,
+    trainer: GOLFTrainer,
+    dataset: GOLFDataset | None,
+    neural_oracle: Optional[torch.nn.Module] = None,
+    light_save: bool = False,
+    phase_prefix: str = "",
+) -> None:
+    """
+    Save a checkpoint of the current training state.
+
+    Args:
+        experiment_folder: Path to the experiment folder
+        iteration: Current training iteration number
+        trainer: The GOLF trainer object
+        dataset: Optional active learning dataset to save
+        neural_oracle: Optional neural oracle model to save
+        light_save: If True, only saves a lightweight checkpoint with model weights.
+                   If False, saves full checkpoint including replay buffer and oracle.
+        phase_prefix: Optional prefix for checkpoint filenames, e.g. ``"baseline_"``
+                     or ``"al_"``.  Keeps Phase 1 and Phase 2 checkpoints separate.
+    """
+    save_type = "light" if light_save else "full"
+    checkpoint_path = (
+        f"{experiment_folder}/{phase_prefix}{save_type}_cp_epoch_{iteration}"
+    )
+
+    if light_save:
+        trainer.light_save(checkpoint_path)
+        return
+
+    # Remove previous full checkpoints for this phase
+    for cp_file in glob.glob(f"{experiment_folder}/{phase_prefix}full_cp_epoch_*"):
+        os.remove(cp_file)
+
+    # Save model and optimizer state
+    trainer.save(checkpoint_path)
+
+    # Save neural oracle if provided
+    if neural_oracle is not None:
+        torch.save(neural_oracle.state_dict(), f"{checkpoint_path}_neural_oracle")
+
+    # Save replay buffer if provided
+    if dataset is not None:
+        with open(f"{checkpoint_path}_dataset", "wb") as f:
+            dataset.save(f)

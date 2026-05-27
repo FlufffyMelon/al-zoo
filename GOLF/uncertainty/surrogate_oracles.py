@@ -1,0 +1,663 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from copy import deepcopy
+
+import numpy as np
+import torch
+from rdkit.Chem import AddHs, AllChem, Conformer, MolFromSmiles
+from torch_geometric.data import Batch
+from torch_scatter import scatter
+
+from GOLF.env.xyz2mol import set_coordinates
+from GOLF.uncertainty.catboost.features import (
+    FEATURE_NAMES,
+    compute_disagreement_features,
+)
+from GOLF.uncertainty.thresholding import ThresholdStrategy
+from GOLF.uncertainty.uncertainty_metrics import (
+    compute_force_cosine_similarity,
+    compute_uncertainty_feature,
+    resolve_uncertainty_feature_name,
+)
+from GOLF.utils.openff_utils import get_openff_energy_and_forces
+
+class BasicOracle:
+    def __init__(self, model):
+        self.model = model
+
+    def load(self, filename, device):
+        self.model.load_state_dict(
+            torch.load(f"{filename}_oracle", map_location=f"cuda:{device}")
+        )
+
+    def save(self, filename):
+        torch.save(self.model.state_dict(), f"{filename}_oracle")
+
+
+class NeuralOracle(BasicOracle, ABC):
+    """Common base for disagreement-based neural surrogate oracles.
+
+    Subclasses implement ``score_batch`` and return per-molecule uncertainty
+    scores that are consumed by ``threshold_strategy``.
+    """
+
+    def __init__(
+        self,
+        model,
+        noise_interpolation_factor,
+        tau,
+        threshold_strategy: ThresholdStrategy,
+        baseline_checkpoints=None,
+        checkpoint=None,
+        remap=True,
+        delta_energy_thresh=None,
+        mean_force_cos_thresh=None,
+        verbose: bool = False,
+    ):
+        super().__init__(model)
+        self.model = deepcopy(model)
+        self.noise_interpolation_factor = noise_interpolation_factor
+        self.baseline_checkpoints = baseline_checkpoints
+        self.tau = tau
+        self.threshold_strategy = threshold_strategy
+        self.delta_energy_thresh = delta_energy_thresh
+        self.mean_force_cos_thresh = mean_force_cos_thresh
+        self.verbose = verbose
+
+        if checkpoint is not None:
+            self.model.load(checkpoint, remap=remap)
+        else:
+            self.initialize_weights()
+
+    def calculate_energy_forces(self, molecules, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list(molecules)
+        output = self.model(batch)
+        return (
+            output["energy"].detach().cpu(),
+            output["forces"].detach().cpu(),
+            batch.batch.cpu(),
+        )
+
+    @abstractmethod
+    def score_batch(
+        self,
+        online_forces: torch.Tensor,
+        oracle_forces: torch.Tensor,
+        batch_indices: torch.Tensor,
+        online_energy: torch.Tensor,
+        oracle_energy: torch.Tensor,
+        n_atoms: torch.Tensor,
+    ) -> np.ndarray:
+        """Return per-molecule uncertainty scores."""
+
+    def get_uncertainty_scores(
+        self,
+        selected_actions,
+        previous_molecules,
+    ) -> np.ndarray:
+        """Compute per-molecule uncertainty scores for current batch state."""
+        online_forces = selected_actions["forces"]
+        online_energy = selected_actions["energy"]
+        oracle_energy, oracle_forces, batch_indices = self.calculate_energy_forces(
+            previous_molecules
+        )
+        n_atoms = torch.tensor(
+            [mol.num_nodes for mol in previous_molecules], dtype=torch.long
+        )
+        return np.asarray(
+            self.score_batch(
+                online_forces=online_forces,
+                oracle_forces=oracle_forces,
+                batch_indices=batch_indices,
+                online_energy=online_energy,
+                oracle_energy=oracle_energy,
+                n_atoms=n_atoms,
+            ),
+            dtype=float,
+        ).ravel()
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        online_forces = selected_actions["forces"]
+        online_energy = selected_actions["energy"]
+        oracle_energy, oracle_forces, batch_indices = self.calculate_energy_forces(
+            previous_molecules
+        )
+        n_atoms = torch.tensor(
+            [mol.num_nodes for mol in previous_molecules], dtype=torch.long
+        )
+        scores = np.asarray(
+            self.score_batch(
+                online_forces=online_forces,
+                oracle_forces=oracle_forces,
+                batch_indices=batch_indices,
+                online_energy=online_energy,
+                oracle_energy=oracle_energy,
+                n_atoms=n_atoms,
+            ),
+            dtype=float,
+        ).ravel()
+
+        info = kwargs.get("info", {})
+        info["uncertainty_scores"] = scores
+        steps = np.asarray(
+            info.get("env_steps", [0] * len(previous_molecules)),
+            dtype=int,
+        )
+        dft_criterion = self.threshold_strategy.should_flag_batch(scores, steps)
+
+        if self.mean_force_cos_thresh is not None:
+            mean_force_cos = compute_force_cosine_similarity(
+                oracle_forces, online_forces, batch_indices, aggregation="mean"
+            )
+            dft_criterion = dft_criterion & (
+                mean_force_cos < self.mean_force_cos_thresh
+            ).numpy()
+
+        if self.delta_energy_thresh is not None:
+            energy, _, _ = self.calculate_energy_forces(molecules)
+            energy_delta = oracle_energy - energy
+            dft_criterion = dft_criterion & (
+                energy_delta < -abs(self.delta_energy_thresh)
+            ).numpy()
+
+        if self.verbose:
+            print(f"scores: {scores}")
+            print(f"dft_criterion: {dft_criterion}")
+            print("-" * 40)
+        return dft_criterion
+
+    def initialize_weights(self):
+        model_state = self.model.state_dict()
+
+        if self.baseline_checkpoints is not None:
+            model_tmp = deepcopy(self.model)
+            model_tmp.load(self.baseline_checkpoints[0])
+            model_state = model_tmp.state_dict()
+            for checkpoint_path in self.baseline_checkpoints[1:]:
+                model_tmp.load(checkpoint_path)
+                for key in model_state:
+                    model_state[key] = (
+                        self.tau * model_state[key]
+                        + (1 - self.tau) * model_tmp.state_dict()[key]
+                    )
+        else:
+            tau = 1 - self.noise_interpolation_factor
+            random_state = {k: torch.randn_like(v) for k, v in model_state.items()}
+            for key in model_state:
+                model_state[key] = (
+                    tau * model_state[key] + (1 - tau) * random_state[key]
+                )
+
+        self.model.load_state_dict(model_state)
+
+    def update_model(self, new_model):
+        for new_param, param in zip(new_model.parameters(), self.model.parameters()):
+            param.data.copy_(self.tau * param.data + (1 - self.tau) * new_param.data)
+
+
+class SingleFeatureOracle(NeuralOracle):
+    """Neural oracle with uncertainty = one selected disagreement feature."""
+
+    def __init__(
+        self,
+        model,
+        noise_interpolation_factor,
+        tau,
+        threshold_strategy: ThresholdStrategy,
+        feature_name: str = "force_abs_error",
+        aggregation: str | None = "mean",
+        baseline_checkpoints=None,
+        checkpoint=None,
+        remap=True,
+        delta_energy_thresh=None,
+        mean_force_cos_thresh=None,
+        verbose: bool = False,
+    ):
+        super().__init__(
+            model=model,
+            noise_interpolation_factor=noise_interpolation_factor,
+            tau=tau,
+            threshold_strategy=threshold_strategy,
+            baseline_checkpoints=baseline_checkpoints,
+            checkpoint=checkpoint,
+            remap=remap,
+            delta_energy_thresh=delta_energy_thresh,
+            mean_force_cos_thresh=mean_force_cos_thresh,
+            verbose=verbose,
+        )
+        self.feature_name = resolve_uncertainty_feature_name(feature_name, aggregation)
+        self.aggregation = aggregation
+
+    def score_batch(
+        self,
+        online_forces: torch.Tensor,
+        oracle_forces: torch.Tensor,
+        batch_indices: torch.Tensor,
+        online_energy: torch.Tensor,
+        oracle_energy: torch.Tensor,
+        n_atoms: torch.Tensor,
+    ) -> np.ndarray:
+        scores = compute_uncertainty_feature(
+            feature_name=self.feature_name,
+            aggregation=None,
+            neural_forces=oracle_forces,
+            online_forces=online_forces,
+            batch_indices=batch_indices,
+            neural_energy=oracle_energy,
+            online_energy=online_energy,
+            n_atoms=n_atoms,
+        )
+        return scores.detach().cpu().numpy()
+
+
+class CatBoostOracle(NeuralOracle):
+    def __init__(
+        self,
+        model,
+        noise_interpolation_factor,
+        tau,
+        threshold_strategy: ThresholdStrategy,
+        catboost_model_path=None,
+        catboost_params=None,
+        baseline_checkpoints=None,
+        checkpoint=None,
+        remap=True,
+        delta_energy_thresh=None,
+        mean_force_cos_thresh=None,
+        verbose: bool = False,
+    ):
+        super().__init__(
+            model=model,
+            noise_interpolation_factor=noise_interpolation_factor,
+            tau=tau,
+            threshold_strategy=threshold_strategy,
+            baseline_checkpoints=baseline_checkpoints,
+            checkpoint=checkpoint,
+            remap=remap,
+            delta_energy_thresh=delta_energy_thresh,
+            mean_force_cos_thresh=mean_force_cos_thresh,
+            verbose=verbose,
+        )
+        self.catboost_params = catboost_params or {}
+        self.catboost_model = None
+        if catboost_model_path is not None:
+            self.load_catboost(catboost_model_path)
+
+    def score_batch(
+        self,
+        online_forces: torch.Tensor,
+        oracle_forces: torch.Tensor,
+        batch_indices: torch.Tensor,
+        online_energy: torch.Tensor,
+        oracle_energy: torch.Tensor,
+        n_atoms: torch.Tensor,
+    ) -> np.ndarray:
+        if self.catboost_model is None:
+            # Fallback for the very first calibration before CB is trained:
+            # use a robust single feature compatible with notebook analysis.
+            features = compute_disagreement_features(
+                online_forces=online_forces,
+                oracle_forces=oracle_forces,
+                batch_indices=batch_indices,
+                online_energy=online_energy,
+                oracle_energy=oracle_energy,
+                n_atoms=n_atoms,
+            )
+            return features[:, FEATURE_NAMES.index("force_mag_diff_mean")]
+
+        features = compute_disagreement_features(
+            online_forces=online_forces,
+            oracle_forces=oracle_forces,
+            batch_indices=batch_indices,
+            online_energy=online_energy,
+            oracle_energy=oracle_energy,
+            n_atoms=n_atoms,
+        )
+        x = np.log1p(np.clip(features, 0.0, None))
+        return np.expm1(self.catboost_model.predict(x))
+
+    def load_catboost(self, path):
+        from catboost import CatBoostRegressor
+
+        self.catboost_model = CatBoostRegressor()
+        self.catboost_model.load_model(path)
+
+    def save_catboost(self, path):
+        if self.catboost_model is not None:
+            self.catboost_model.save_model(path)
+
+
+class RdkitOracle(BasicOracle):
+    def __init__(
+        self,
+        model,
+        forcefield: str = "MMFF",
+        minimize_max_its: int = 0,
+        verbose: bool = False,
+    ):
+        super().__init__(model=None)
+        assert forcefield in {"MMFF", "UFF"}, "forcefield must be 'MMFF' or 'UFF'"
+        self.forcefield = forcefield
+        self.minimize_max_its = int(minimize_max_its)
+        self.verbose = verbose
+
+    def _make_rdkit_mol(self, smiles, data):
+        assert smiles is not None, "SMILES is required to build RDKit molecule"
+        mol = MolFromSmiles(smiles)
+        mol = AddHs(mol)
+        num_atoms = getattr(data, "num_nodes", None) or len(data.z)
+        mol.AddConformer(Conformer(num_atoms))
+        set_coordinates(mol, data.pos.double().numpy())
+        return mol
+
+    def _get_forcefield(self, mol):
+        if self.forcefield == "MMFF":
+            return AllChem.MMFFGetMoleculeForceField(
+                mol, AllChem.MMFFGetMoleculeProperties(mol), confId=0
+            )
+        return AllChem.UFFGetMoleculeForceField(mol, confId=0)
+
+    def calculate_energy_forces(self, molecules, smiles_list=None, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        energies = np.zeros(len(indices), dtype=float)
+        forces = [None] * len(indices)
+        for out_i, idx in enumerate(indices):
+            smiles = smiles_list[idx]
+            rd_mol = self._make_rdkit_mol(smiles, molecules[idx])
+            ff = self._get_forcefield(rd_mol)
+            ff.Initialize()
+            if self.minimize_max_its > 0:
+                ff.Minimize(maxIts=self.minimize_max_its)
+            energies[out_i] = float(ff.CalcEnergy())
+            grad = np.asarray(ff.CalcGrad(), dtype=np.float32).reshape(
+                (rd_mol.GetNumAtoms(), 3)
+            )
+            forces[out_i] = -grad
+        return energies, forces
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_energy, _ = self.calculate_energy_forces(
+            previous_molecules, smiles_list=kwargs["smiles"]
+        )
+        energy, _ = self.calculate_energy_forces(
+            molecules, smiles_list=kwargs["smiles"]
+        )
+        return (previous_energy - energy) < 0
+
+    def load(self, filename, device=None):
+        return None
+
+    def save(self, filename):
+        return None
+
+
+class OpenFFOracle(BasicOracle):
+    def __init__(
+        self,
+        model,
+        forcefield: str = "openff-2.0.0.offxml",
+        platform: str = None,
+        verbose: bool = False,
+    ):
+        super().__init__(model=None)
+        self.forcefield = forcefield
+        self.platform = platform
+        self.verbose = verbose
+
+    def calculate_energy_forces(self, molecules, smiles_list=None, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        energies = np.zeros(len(indices), dtype=float)
+        forces = [None] * len(indices)
+        for out_i, idx in enumerate(indices):
+            smiles = smiles_list[idx]
+            positions = molecules[idx].pos.double().numpy()
+            try:
+                energy, force = get_openff_energy_and_forces(
+                    smiles=smiles,
+                    positions=positions,
+                    forcefield_name=self.forcefield,
+                    platform=self.platform,
+                )
+                energies[out_i] = energy
+                forces[out_i] = force
+            except UnsupportedElementError:
+                energies[out_i] = np.nan
+                forces[out_i] = None
+        return energies, forces
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_energy, _ = self.calculate_energy_forces(
+            previous_molecules, smiles_list=kwargs["smiles"]
+        )
+        energy, _ = self.calculate_energy_forces(
+            molecules, smiles_list=kwargs["smiles"]
+        )
+        energy_delta = previous_energy - energy
+        assert not np.any(np.isnan(energy_delta)), "Energy delta is NaN"
+        return energy_delta < 0
+
+    def load(self, filename, device=None):
+        return None
+
+    def save(self, filename):
+        return None
+
+
+class EnsembleOracle(BasicOracle):
+    def __init__(
+        self,
+        model,
+        energy_threshold_strategy: ThresholdStrategy = None,
+        force_threshold_strategy: ThresholdStrategy = None,
+        verbose: bool = False,
+    ):
+        super().__init__(model)
+        assert (
+            energy_threshold_strategy is not None
+            or force_threshold_strategy is not None
+        ), "At least one threshold strategy must be provided"
+        self.energy_threshold_strategy = energy_threshold_strategy
+        self.force_threshold_strategy = force_threshold_strategy
+        self.verbose = verbose
+
+    def calculate_energy_forces(self, molecules, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list(molecules)
+        output = self.model(batch)
+        assert (
+            output.get("energy_ensemble", None) is not None
+            and output.get("forces_ensemble", None) is not None
+        ), "Ensemble architecture of the model must be used with this type of oracle"
+        return (
+            output["energy_ensemble"].detach().cpu(),
+            output["forces_ensemble"].detach().cpu(),
+        )
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_ensemble_energy, forces_ensemble = self.calculate_energy_forces(
+            previous_molecules
+        )
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        n_atoms = torch.tensor([mol.num_nodes for mol in molecules], dtype=torch.long)
+
+        energy_criterion = None
+        if self.energy_threshold_strategy is not None:
+            energies_std = torch.std(previous_ensemble_energy, dim=0)
+            rho_energies = (energies_std / torch.sqrt(n_atoms)).numpy()
+            energy_criterion = self.energy_threshold_strategy.should_flag_batch(
+                rho_energies, steps
+            )
+            info["energy_dispersion"] = rho_energies
+
+        force_criterion = None
+        if self.force_threshold_strategy is not None:
+            batch_idx = torch.repeat_interleave(torch.arange(len(molecules)), n_atoms)
+            force_magnitudes = torch.norm(forces_ensemble, dim=2)
+            force_magnitudes_std = torch.std(force_magnitudes, dim=0)
+            rho_force_magnitudes = scatter(
+                force_magnitudes_std, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            force_criterion = self.force_threshold_strategy.should_flag_batch(
+                rho_force_magnitudes, steps
+            )
+            info["force_magnitude_dispersion"] = rho_force_magnitudes
+
+        if energy_criterion is not None and force_criterion is not None:
+            return energy_criterion | force_criterion
+        if energy_criterion is not None:
+            return energy_criterion
+        return force_criterion
+
+    def save(self, filename):
+        for i, model in enumerate(self.model.nnp):
+            torch.save(model.state_dict(), f"{filename}_oracle_{i + 1}")
+
+
+class MVEOracle(BasicOracle):
+    def __init__(
+        self,
+        model,
+        energy_threshold_strategy: ThresholdStrategy = None,
+        force_threshold_strategy: ThresholdStrategy = None,
+        verbose: bool = True,
+    ):
+        super().__init__(model)
+        assert (
+            energy_threshold_strategy is not None
+            or force_threshold_strategy is not None
+        ), "At least one threshold strategy must be provided"
+        self.energy_threshold_strategy = energy_threshold_strategy
+        self.force_threshold_strategy = force_threshold_strategy
+        self.verbose = verbose
+
+    def calculate_energy_forces(self, molecules, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list(molecules)
+        output = self.model(batch)
+        assert (
+            output.get("energy_variance", None) is not None
+            and output.get("forces_variance", None) is not None
+        ), "MVE architecture of the model must be used with this type of oracle"
+        return (
+            output["energy_variance"].detach().cpu(),
+            output["forces_variance"].detach().cpu(),
+        )
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_energy_variance, previous_forces_variance = self.calculate_energy_forces(
+            previous_molecules
+        )
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        n_atoms = torch.tensor([mol.num_nodes for mol in molecules], dtype=torch.long)
+        batch_idx = torch.repeat_interleave(torch.arange(len(molecules)), n_atoms)
+
+        energy_criterion = None
+        if self.energy_threshold_strategy is not None:
+            rho_energies = scatter(
+                previous_energy_variance, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            energy_criterion = self.energy_threshold_strategy.should_flag_batch(
+                rho_energies, steps
+            )
+            info["energy_dispersion"] = rho_energies
+
+        force_criterion = None
+        if self.force_threshold_strategy is not None:
+            rho_forces = scatter(
+                previous_forces_variance, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            force_criterion = self.force_threshold_strategy.should_flag_batch(
+                rho_forces, steps
+            )
+            info["force_magnitude_dispersion"] = rho_forces
+
+        if energy_criterion is not None and force_criterion is not None:
+            return energy_criterion | force_criterion
+        if energy_criterion is not None:
+            return energy_criterion
+        return force_criterion
+
+
+class RandomOracle(BasicOracle):
+    """Oracle that selects conformations via reservoir sampling.
+
+    Because the trajectory length is unknown in advance, we use the classic
+    single-slot reservoir sampling rule: at step *t* (0-indexed), the current
+    conformation is flagged for DFT with probability 1/(t+1).
+
+    This guarantees that, over an arbitrarily long trajectory of length T,
+    every step is selected with equal probability 1/T in expectation — i.e.
+    conformations are uniformly distributed across time.
+    """
+
+    def __init__(self, model=None, verbose: bool = False):
+        super().__init__(model=None)
+        self.verbose = verbose
+
+    def calculate_energy_forces(self, molecules, indices=None):
+        return None, None
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        info = kwargs.get("info", {})
+        steps = np.asarray(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        # Reservoir sampling: accept step t with probability 1/(t+1)
+        probs = 1.0 / (steps + 1)
+        flags = np.random.uniform(size=len(probs)) < probs
+        if self.verbose:
+            print(f"reservoir steps: {steps}")
+            print(f"reservoir probs: {probs}")
+            print(f"reservoir flags: {flags}")
+        return flags
+
+    def load(self, filename, device=None):
+        return None
+
+    def save(self, filename):
+        return None
+
+
+class DatasetOracle(BasicOracle):
+    def __init__(self, model=None, verbose: bool = False):
+        super().__init__(model=None)
+        self.verbose = verbose
+
+    def calculate_energy_forces(self, molecules, indices=None):
+        return None, None
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        return np.ones(len(molecules), dtype=bool)
+
+    def load(self, filename, device=None):
+        return None
+
+    def save(self, filename):
+        return None

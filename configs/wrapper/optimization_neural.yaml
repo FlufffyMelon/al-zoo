@@ -1,0 +1,31 @@
+env:
+    _target_: GOLF.env.OptimizationWrapper
+    db_path: ${db_path}
+    n_parallel: ${batch_size}
+    timelimit: 200
+    energy_scale: 1.0
+    force_scale: 1.0
+    shuffle: true
+    dft_queue_size: ${num_training_episodes_per_update}
+    mode: train
+    max_num_negative_rewards: 1
+    verbose: false
+    rank: ${to_int:${oc.env:RANK}}
+    world_size: ${to_int:${oc.env:WORLD_SIZE}}
+    seed: ${seed}
+
+eval_env:
+    _target_: GOLF.env.OptimizationWrapper
+    db_path: ${eval_db_path}
+    n_parallel: ${eval_batch_size}
+    timelimit: 500
+    energy_scale: 1.0
+    force_scale: 1.0
+    shuffle: true
+    dft_queue_size: ${num_eval_episodes}
+    mode: eval
+    max_num_negative_rewards: 1
+    verbose: false
+    rank: ${to_int:${oc.env:RANK}}
+    world_size: ${to_int:${oc.env:WORLD_SIZE}}
+    seed: ${seed}

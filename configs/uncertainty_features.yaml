@@ -1,0 +1,16 @@
+uncertainty_features:
+  - output_name: force_error_norm_max
+    feature_name: force_error_norm
+    aggregation: max
+  - output_name: force_squared_error_mean
+    feature_name: force_squared_error
+    aggregation: mean
+  - output_name: force_abs_error_mean
+    feature_name: force_abs_error
+    aggregation: mean
+  - output_name: force_mag_diff_mean
+    feature_name: force_mag_diff
+    aggregation: mean
+  - output_name: force_cosine_similarity_mean
+    feature_name: force_cosine_similarity
+    aggregation: mean

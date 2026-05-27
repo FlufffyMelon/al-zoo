@@ -1,0 +1,56 @@
+job_type: GOLF
+
+# Global parameters
+max_epochs_num: 50
+max_total_conformations: 1000
+num_epochs_per_update: 1
+num_training_episodes_per_update: 20
+batch_size: 20
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1000000 # No eval
+
+# Logging parameters
+project_name: GOLF-pyg-dimenet
+exp_name: GOLF-dimenet-mve-short
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/train_medium.lmdb
+eval_db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# Checkpoint parameters
+load_baseline:
+  - ${hydra:runtime.cwd}/../../checkpoints/dimenet-mve-baseline-train-medium/dimenet_mve_train_medium_200
+
+load_trainer: null
+full_checkpoint_freq: 5
+light_checkpoint_freq: 5
+
+# Server parameters
+redis_host: 10.233.30.252
+redis_port: 6380
+
+defaults:
+  - _self_
+  - data: GOLF_dataloader.yaml
+  - trainer: mve_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_mve.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve.yaml
+  - surrogate_oracle: mve_oracle.yaml
+  - genuine_oracle: dft_oracle.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

@@ -1,0 +1,98 @@
+# Minimal config for uncertainty analysis script
+# Usage: python scripts/analyze_uncertainty/analyze_uncertainty_online.py --config configs/analyze_uncertainty.yaml ...
+
+# Basic parameters
+batch_size: 64
+seed: 42
+forces_norm_limit: 10.0
+
+# Uncertainty metrics/features collected by helper scripts.
+uncertainty_features:
+  - output_name: force_error_norm_max
+    feature_name: force_error_norm
+    aggregation: max
+  - output_name: force_squared_error_mean
+    feature_name: force_squared_error
+    aggregation: mean
+  - output_name: force_abs_error_mean
+    feature_name: force_abs_error
+    aggregation: mean
+  - output_name: force_mag_diff_mean
+    feature_name: force_mag_diff
+    aggregation: mean
+  - output_name: force_cosine_similarity_mean
+    feature_name: force_cosine_similarity
+    aggregation: mean
+
+# Data paths - UPDATE THESE FOR YOUR SETUP
+db_path: /home/tsypin/data/train_medium.lmdb
+
+# Model architecture (DimeNet++)
+model:
+  _target_: GOLF.models.DimeNetPlusPlusWrap
+  node_latent_dim: 50
+  hidden_channels: 256
+  num_blocks: 6
+  int_emb_size: 64
+  basis_emb_size: 8
+  out_emb_channels: 256
+  num_spherical: 7
+  num_radial: 6
+  envelope_exponent: 5
+  num_before_skip: 1
+  num_after_skip: 2
+  num_output_layers: 3
+  cutoff: 5.0
+  regress_forces: True
+  use_pbc: False
+  otf_graph: True
+
+# Actor wraps the model
+actor:
+  _target_: GOLF.GOLF_actor.Actor
+  nnp: ${model}
+  forces_norm_limit: ${forces_norm_limit}
+
+# Environment wrapper
+wrapper:
+  env:
+    _target_: GOLF.env.OptimizationWrapper
+    db_path: ${db_path}
+    n_parallel: ${batch_size}
+    timelimit: 200
+    energy_scale: 1.0
+    force_scale: 1.0
+    shuffle: true
+    dft_queue_size: 100
+    mode: train
+    max_num_negative_rewards: 1
+    verbose: false
+    seed: ${seed}
+
+# Policy (L-BFGS optimizer)
+policy:
+  policy:
+    _target_: GOLF.optim.conformation_optimizers.LBFGSConformationOptimizer
+    n_parallel: ${batch_size}
+    optimizer:
+      _target_: GOLF.optim.LBFGS
+      _partial_: true
+      lr: 1
+      max_iter: 5
+    grad_threshold: 1e-5
+    lbfgs_device: "cpu"
+
+# Neural oracle config
+# Checkpoint will be overridden by --neural-oracle-checkpoint CLI arg
+surrogate_oracle:
+  _target_: GOLF.uncertainty.surrogate_oracles.SingleFeatureOracle
+  noise_interpolation_factor: 0.0
+  tau: 0.9
+  feature_name: force_mag_diff
+  aggregation: mean
+  threshold_strategy:
+    _target_: GOLF.uncertainty.thresholding.FixedThreshold
+    threshold: 0.0
+  mean_force_cos_thresh: 0.9
+  checkpoint: null
+  remap: False

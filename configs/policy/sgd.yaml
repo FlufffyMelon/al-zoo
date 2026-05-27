@@ -1,0 +1,9 @@
+_target_: GOLF.optim.conformation_optimizers.ConformationOptimizer
+
+n_parallel: ${n_parallel}
+
+optimizer:
+  _target_: torch.optim.SGD
+  _partial_: true
+  lr: 1
+  momentum: 0.9

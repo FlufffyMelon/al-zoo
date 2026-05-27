@@ -1,0 +1,11 @@
+_target_: GOLF.optim.conformation_optimizers.LBFGSConformationOptimizer
+
+n_parallel: ${batch_size}
+optimizer:
+  _target_: GOLF.optim.LBFGS
+  _partial_: true
+  lr: 1
+  max_iter: 5
+grad_threshold: 1e-5
+lbfgs_device: "cpu"
+

@@ -1,0 +1,39 @@
+job_type: train_baseline
+
+# Global parameters
+max_epochs_num: 100
+batch_size: 10
+eval_batch_size: 2
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: GOLF-pyg-baseline-DDP-SPICE
+exp_name: baseline_dimenetplusplus_spice
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../../data/SPICE/full_spice_train.lmdb
+eval_db_path: ${hydra:runtime.cwd}/../../../data/SPICE/full_spice_val.lmdb
+log_dir: ${hydra:runtime.cwd}/../../../GOLF-pyg/results/SPICE
+
+# Checkpoint parameters
+load_baseline: null
+load_model: null
+full_checkpoint_freq: 100
+light_checkpoint_freq: 10
+
+defaults:
+  - _self_
+  - data: baseline_dataloader.yaml
+  - actor: single_actor.yaml
+  - trainer: gemnet_spice_onecyclelr_trainer.yaml
+  - model: gemnet_oc_charges.yaml
+  - logger: wandb_logger.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

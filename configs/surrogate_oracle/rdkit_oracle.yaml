@@ -1,0 +1,5 @@
+_target_: GOLF.uncertainty.surrogate_oracles.RdkitOracle
+
+forcefield: MMFF
+minimize_max_its: 0
+verbose: false
