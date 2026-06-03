@@ -38,7 +38,7 @@ redis_port: 6381
 defaults:
   - _self_
   - data: GOLF_dataloader.yaml
-  - trainer: warmup_cosine_trainer.yaml
+  - trainer: default_trainer.yaml
   - policy: lbfgs.yaml
   - wrapper: optimization_neural.yaml
   - model: dimenetplusplus_oc.yaml
@@ -46,7 +46,6 @@ defaults:
   - actor: single_actor.yaml
   - surrogate_oracle: random_oracle.yaml
   - genuine_oracle: dft_oracle.yaml
-  - calibration: disabled.yaml
 
 # need this to set working dir as current dir
 hydra:

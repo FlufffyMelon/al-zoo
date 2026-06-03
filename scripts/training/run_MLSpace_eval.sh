@@ -24,7 +24,6 @@ fi
 
 # Activate environment
 conda activate golf_env
-conda install geometric -c conda-forge
 
 mkdir -p logs
 

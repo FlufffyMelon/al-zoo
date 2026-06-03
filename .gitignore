@@ -16,11 +16,11 @@
 *.DS_Store
 
 # Ignore logs notebooks and env data
-results
-trajectories
-notebooks
-evaluate_action_norms
-env/data
+results/*
+checkpoints/*
+data/*
+graphify-out/*
+mutagen.yml*
 
 # Ignore figures
 *.html

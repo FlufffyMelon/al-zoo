@@ -38,7 +38,6 @@ defaults:
   - _self_
   - env: optimization_env.yaml
   - policy: lbfgs_evaluate.yaml
-  # - policy: geometric_tric_evaluate.yaml
   - model: dimenetplusplus_oc.yaml
   - actor: single_actor.yaml
 

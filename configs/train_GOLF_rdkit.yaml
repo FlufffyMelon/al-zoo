@@ -49,7 +49,6 @@ defaults:
   - actor: single_actor.yaml
   - surrogate_oracle: rdkit_oracle.yaml
   - genuine_oracle: dft_oracle.yaml
-  - calibration: disabled.yaml
 
 # need this to set working dir as current dir
 hydra:

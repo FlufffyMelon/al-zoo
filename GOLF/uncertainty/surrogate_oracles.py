@@ -10,10 +10,6 @@ from torch_geometric.data import Batch
 from torch_scatter import scatter
 
 from GOLF.env.xyz2mol import set_coordinates
-from GOLF.uncertainty.catboost.features import (
-    FEATURE_NAMES,
-    compute_disagreement_features,
-)
 from GOLF.uncertainty.thresholding import ThresholdStrategy
 from GOLF.uncertainty.uncertainty_metrics import (
     compute_force_cosine_similarity,
@@ -253,83 +249,6 @@ class SingleFeatureOracle(NeuralOracle):
             n_atoms=n_atoms,
         )
         return scores.detach().cpu().numpy()
-
-
-class CatBoostOracle(NeuralOracle):
-    def __init__(
-        self,
-        model,
-        noise_interpolation_factor,
-        tau,
-        threshold_strategy: ThresholdStrategy,
-        catboost_model_path=None,
-        catboost_params=None,
-        baseline_checkpoints=None,
-        checkpoint=None,
-        remap=True,
-        delta_energy_thresh=None,
-        mean_force_cos_thresh=None,
-        verbose: bool = False,
-    ):
-        super().__init__(
-            model=model,
-            noise_interpolation_factor=noise_interpolation_factor,
-            tau=tau,
-            threshold_strategy=threshold_strategy,
-            baseline_checkpoints=baseline_checkpoints,
-            checkpoint=checkpoint,
-            remap=remap,
-            delta_energy_thresh=delta_energy_thresh,
-            mean_force_cos_thresh=mean_force_cos_thresh,
-            verbose=verbose,
-        )
-        self.catboost_params = catboost_params or {}
-        self.catboost_model = None
-        if catboost_model_path is not None:
-            self.load_catboost(catboost_model_path)
-
-    def score_batch(
-        self,
-        online_forces: torch.Tensor,
-        oracle_forces: torch.Tensor,
-        batch_indices: torch.Tensor,
-        online_energy: torch.Tensor,
-        oracle_energy: torch.Tensor,
-        n_atoms: torch.Tensor,
-    ) -> np.ndarray:
-        if self.catboost_model is None:
-            # Fallback for the very first calibration before CB is trained:
-            # use a robust single feature compatible with notebook analysis.
-            features = compute_disagreement_features(
-                online_forces=online_forces,
-                oracle_forces=oracle_forces,
-                batch_indices=batch_indices,
-                online_energy=online_energy,
-                oracle_energy=oracle_energy,
-                n_atoms=n_atoms,
-            )
-            return features[:, FEATURE_NAMES.index("force_mag_diff_mean")]
-
-        features = compute_disagreement_features(
-            online_forces=online_forces,
-            oracle_forces=oracle_forces,
-            batch_indices=batch_indices,
-            online_energy=online_energy,
-            oracle_energy=oracle_energy,
-            n_atoms=n_atoms,
-        )
-        x = np.log1p(np.clip(features, 0.0, None))
-        return np.expm1(self.catboost_model.predict(x))
-
-    def load_catboost(self, path):
-        from catboost import CatBoostRegressor
-
-        self.catboost_model = CatBoostRegressor()
-        self.catboost_model.load_model(path)
-
-    def save_catboost(self, path):
-        if self.catboost_model is not None:
-            self.catboost_model.save_model(path)
 
 
 class RdkitOracle(BasicOracle):
@@ -599,6 +518,88 @@ class MVEOracle(BasicOracle):
         if energy_criterion is not None:
             return energy_criterion
         return force_criterion
+
+
+class DeepEvidentialOracle(BasicOracle):
+    """Surrogate oracle for Deep Evidential Regression models.
+
+    The wrapped actor (``ActorDeepEvidential``) exposes per-atom
+    ``epistemic_uncertainty`` and ``aleatoric_uncertainty`` derived from the
+    evidential parameters (nu, alpha, beta). This oracle reduces them to a
+    per-molecule score (max over atoms) and flags a conformation for DFT
+    recomputation when the score exceeds the configured threshold. Epistemic
+    uncertainty (reducible / model uncertainty) is the natural signal for
+    active-learning selection; aleatoric thresholding is optional.
+    """
+
+    def __init__(
+        self,
+        model,
+        epistemic_threshold_strategy: ThresholdStrategy = None,
+        aleatoric_threshold_strategy: ThresholdStrategy = None,
+        verbose: bool = True,
+    ):
+        super().__init__(model)
+        assert (
+            epistemic_threshold_strategy is not None
+            or aleatoric_threshold_strategy is not None
+        ), "At least one threshold strategy must be provided"
+        self.epistemic_threshold_strategy = epistemic_threshold_strategy
+        self.aleatoric_threshold_strategy = aleatoric_threshold_strategy
+        self.verbose = verbose
+
+    def calculate_uncertainties(self, molecules, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list(molecules)
+        output = self.model(batch)
+        assert (
+            output.get("epistemic_uncertainty", None) is not None
+            and output.get("aleatoric_uncertainty", None) is not None
+        ), "Deep Evidential architecture of the model must be used with this type of oracle"
+        return (
+            output["epistemic_uncertainty"].detach().cpu(),
+            output["aleatoric_uncertainty"].detach().cpu(),
+        )
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_epistemic, previous_aleatoric = self.calculate_uncertainties(
+            previous_molecules
+        )
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        n_atoms = torch.tensor([mol.num_nodes for mol in molecules], dtype=torch.long)
+        batch_idx = torch.repeat_interleave(torch.arange(len(molecules)), n_atoms)
+
+        epistemic_criterion = None
+        if self.epistemic_threshold_strategy is not None:
+            rho_epistemic = scatter(
+                previous_epistemic, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            epistemic_criterion = self.epistemic_threshold_strategy.should_flag_batch(
+                rho_epistemic, steps
+            )
+            info["epistemic_dispersion"] = rho_epistemic
+
+        aleatoric_criterion = None
+        if self.aleatoric_threshold_strategy is not None:
+            rho_aleatoric = scatter(
+                previous_aleatoric, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            aleatoric_criterion = self.aleatoric_threshold_strategy.should_flag_batch(
+                rho_aleatoric, steps
+            )
+            info["aleatoric_dispersion"] = rho_aleatoric
+
+        if epistemic_criterion is not None and aleatoric_criterion is not None:
+            return epistemic_criterion | aleatoric_criterion
+        if epistemic_criterion is not None:
+            return epistemic_criterion
+        return aleatoric_criterion
 
 
 class RandomOracle(BasicOracle):

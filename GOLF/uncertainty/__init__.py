@@ -1,25 +1,23 @@
 from .surrogate_oracles import (
-    CatBoostOracle,
     DatasetOracle,
+    DeepEvidentialOracle,
     EnsembleOracle,
     MVEOracle,
     NeuralOracle,
     OpenFFOracle,
+    RandomOracle,
     RdkitOracle,
     SingleFeatureOracle,
 )
 
-from .oracle_calibration import calibrate_threshold_strategy, run_threshold_calibration
-
 __all__ = [
     "NeuralOracle",
     "SingleFeatureOracle",
-    "CatBoostOracle",
     "RdkitOracle",
     "OpenFFOracle",
     "EnsembleOracle",
     "MVEOracle",
+    "DeepEvidentialOracle",
+    "RandomOracle",
     "DatasetOracle",
-    "calibrate_threshold_strategy",
-    "run_threshold_calibration",
 ]

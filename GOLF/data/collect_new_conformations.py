@@ -8,7 +8,6 @@ from torch.nn import Module
 from GOLF.env import OptimizationWrapper
 from GOLF.logger import Logger
 from GOLF.utils import recollate_batch
-from GOLF.env.surrogate_oracles import NeuralOracle
 
 
 def _ddp_device() -> torch.device:

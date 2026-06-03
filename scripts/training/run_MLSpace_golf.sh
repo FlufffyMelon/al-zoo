@@ -24,7 +24,6 @@ fi
 
 # Activate environment
 conda activate golf_env &> log_conda.txt
-conda install -y -n golf_env catboost &> log_conda_install.txt
 
 # Run training
-./run.sh 0,1 train_GOLF_catboost_diversity.yaml &> log_golf.txt
+./run.sh 0,1 train_GOLF_ensemble.yaml &> log_golf.txt

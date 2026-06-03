@@ -19,7 +19,6 @@ logging_tcp_client: false
 
 # Paths
 db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
-# checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/dimenet-GOLF-catboost-new-diversity
 checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/nabla_large_checkpoints/dimenet-baseline-deep-evidential/
 agent_path:
   - ${checkpoint_path}/full_cp_epoch_250_nnp
@@ -38,7 +37,6 @@ defaults:
   - _self_
   - env: optimization_env.yaml
   - policy: lbfgs_evaluate.yaml
-  # - policy: geometric_tric_evaluate.yaml
   - model: dimenetplusplus_deep_evidential.yaml
   - actor: actor_deep_evidential.yaml
 

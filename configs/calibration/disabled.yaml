@@ -1,2 +1,0 @@
-# Disabled calibration - use static thresholds from surrogate_oracle config
-enabled: false

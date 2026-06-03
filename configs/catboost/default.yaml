@@ -1,9 +1,0 @@
-train_trajectories_db: /home/jovyan/semenchuk/GOLF-pyg/data/catboost_trajectories/train_200_trajectories.db
-eval_trajectories_db: /home/jovyan/semenchuk/GOLF-pyg/data/test_trajectories.db
-eval_max_samples: 100
-batch_size: 10
-gpu_device: null
-
-# Set to an integer (> num_training_episodes_per_update) to enable diversity
-# selection via Farthest Point Sampling.  null disables it (default behaviour).
-diversity_pool_size: null
