@@ -5,16 +5,10 @@ import sys
 
 # Add the parent directory to the Python path if the script is run directly
 if __name__ == "__main__":
-    # Get the directory of this script
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    # Get the parent directory (GOLF)
-    parent_dir = os.path.dirname(script_dir)
-    # Get the root directory (parent of GOLF)
-    root_dir = os.path.dirname(parent_dir)
-
-    # Add the root directory to the Python path
-    if root_dir not in sys.path:
-        sys.path.insert(0, root_dir)
+    pkg_parent = os.path.dirname(script_dir)
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
 
 import numpy as np
 import psi4

@@ -21,6 +21,9 @@ checkpoints/*
 data/*
 graphify-out/*
 mutagen.yml*
+.claude/
+.serena/
+redis_*.conf
 
 # Ignore figures
 *.html
