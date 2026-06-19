@@ -1,0 +1,6 @@
+{
+  "source": "known numbers reported by user for the pre-training (epoch 500 MVE) model; not re-run",
+  "model": "dimenet-baseline-mve full_cp_epoch_500_nnp",
+  "success_pct": 83.66,
+  "avg_pct_optimized_energy": 99.58
+}

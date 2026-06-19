@@ -24,6 +24,9 @@ mutagen.yml*
 .claude/
 .serena/
 redis_*.conf
+.clearml_env
+scripts/training/logs/
+*log
 
 # Ignore figures
 *.html
@@ -36,3 +39,7 @@ redis_*.conf
 # Ignore saved torch tensors
 *.pt
 
+# Autoresearch
+autoresearch/experiments
+autoresearch/runs
+autoresearch/results.tsv

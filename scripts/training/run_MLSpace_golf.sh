@@ -2,7 +2,7 @@
 
 set -e
 
-cd /home/jovyan/semenchuk/GOLF-pyg/scripts/training
+cd /home/jovyan/semenchuk/al-zoo/scripts/training
 
 # Find and source conda
 if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then

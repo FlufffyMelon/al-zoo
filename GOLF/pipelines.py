@@ -66,10 +66,8 @@ def train_baseline(cfg: DictConfig):
     # Initialize logger (only on rank 0)
     if local_rank == 0:
         logger = instantiate(cfg.logger, experiment_folder=experiment_folder)
-        wandb.config.update(
-            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
-        )
-        wandb.watch(actor)
+        logger.log_config(OmegaConf.to_container(cfg, resolve=True))
+        logger.watch_model(actor)
     else:
         logger = None
     dist.barrier()
@@ -169,10 +167,8 @@ def train_GOLF(cfg: DictConfig):
     # Initialize logger (rank 0), envs and policy on all ranks
     if local_rank == 0:
         logger = instantiate(cfg.logger, experiment_folder=experiment_folder)
-        wandb.config.update(
-            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
-        )
-        wandb.watch(actor)
+        logger.log_config(OmegaConf.to_container(cfg, resolve=True))
+        logger.watch_model(actor)
     else:
         logger = None
 
@@ -762,12 +758,12 @@ def evaluate(config: DictConfig) -> None:
     )
 
     # Log evaluation results to wandb
-    wandb.init(project=config.project_name, save_code=True, name=config.exp_name)
+    # wandb.init(project=config.project_name, save_code=True, name=config.exp_name)
 
     # Log config
-    wandb.config.update(
-        OmegaConf.to_container(config, resolve=True), allow_val_change=True
-    )
+    # wandb.config.update(
+    #     OmegaConf.to_container(config, resolve=True), allow_val_change=True
+    # )
 
     # Prepare metrics for wandb logging
     metrics = read_metrics(config.evaluation_metrics_path)
@@ -835,44 +831,44 @@ def evaluate(config: DictConfig) -> None:
                 summary_metrics[f"{metric_name}_std_step_{step}"] = std_val
 
         # Log step metrics explicitly as wandb line plots
-        for metric_name, data in step_plot_data.items():
-            data_sorted = sorted(data, key=lambda x: x[0])
-            steps, means, stds = zip(*data_sorted)
-            table_data = []
-            for step, mean, std in zip(steps, means, stds):
-                table_data.append([step, mean, "mean"])
-                table_data.append([step, mean + std, "mean+std"])
-                table_data.append([step, mean - std, "mean-std"])
-            table = wandb.Table(data=table_data, columns=["step", "value", "series"])
-            wandb.log(
-                {
-                    f"{metric_name}": wandb.plot.line(
-                        table,
-                        x="step",
-                        y="value",
-                        stroke="series",
-                        title=f"{metric_name} with std deviation",
-                    )
-                }
-            )
+        # for metric_name, data in step_plot_data.items():
+        #     data_sorted = sorted(data, key=lambda x: x[0])
+        #     steps, means, stds = zip(*data_sorted)
+        #     table_data = []
+        #     for step, mean, std in zip(steps, means, stds):
+        #         table_data.append([step, mean, "mean"])
+        #         table_data.append([step, mean + std, "mean+std"])
+        #         table_data.append([step, mean - std, "mean-std"])
+        #     table = wandb.Table(data=table_data, columns=["step", "value", "series"])
+        #     wandb.log(
+        #         {
+        #             f"{metric_name}": wandb.plot.line(
+        #                 table,
+        #                 x="step",
+        #                 y="value",
+        #                 stroke="series",
+        #                 title=f"{metric_name} with std deviation",
+        #             )
+        #         }
+        #     )
 
     print(json.dumps(summary_metrics, indent=2))
     # Log summary metrics as a table
     summary_metrics_data = []
-    for metric_name, value in summary_metrics.items():
-        summary_metrics_data.append([metric_name, value])
-    summary_table = wandb.Table(data=summary_metrics_data, columns=["Metric", "Value"])
-    wandb.log({"summary_metrics": summary_table})
+    # for metric_name, value in summary_metrics.items():
+    #     summary_metrics_data.append([metric_name, value])
+    # summary_table = wandb.Table(data=summary_metrics_data, columns=["Metric", "Value"])
+    # wandb.log({"summary_metrics": summary_table})
 
     # Log done_step distribution
-    if done_steps:
-        wandb.log(
-            {
-                "done_step_distribution": wandb.Histogram(
-                    sequence=np.array(done_steps),
-                    num_bins=20,
-                ),
-            }
-        )
+    # if done_steps:
+    #     wandb.log(
+    #         {
+    #             "done_step_distribution": wandb.Histogram(
+    #                 sequence=np.array(done_steps),
+    #                 num_bins=20,
+    #             ),
+    #         }
+    #     )
 
-    wandb.finish()
+    # wandb.finish()

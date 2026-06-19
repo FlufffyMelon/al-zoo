@@ -286,7 +286,10 @@ DEPLOY_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 eval "\$(\$HOME/miniconda3/bin/conda shell.bash hook 2>/dev/null)"
 conda activate ${CONDA_ENV}
 
-export PSI4_SCRATCH_DIR="/dev/shm/dft_worker_\${WORKER_ID}"
+export PSI4_SCRATCH_DIR="\$DEPLOY_DIR/scratch/dft_worker_\${WORKER_ID}"
+# Scratch lives on disk, not /dev/shm. Clear leftovers from a previous
+# (possibly crashed) incarnation of this worker before starting.
+rm -rf "\$PSI4_SCRATCH_DIR"
 mkdir -p "\$PSI4_SCRATCH_DIR"
 export PSI4_MEMORY="${PSI4_MEMORY}"
 export PYTHONPATH="\$DEPLOY_DIR"
@@ -297,6 +300,7 @@ exec python "\$DEPLOY_DIR/distributed_dft/dft_client.py" \\
     --num-threads "\$THREADS" \\
     --timeout "\$TIMEOUT" \\
     --client-id "\$WORKER_ID" \\
+    --client-dir "\$DEPLOY_DIR/scratch" \\
     --log-dir "\$DEPLOY_DIR/logs" \\
     --dft-script "\$DEPLOY_DIR/distributed_dft/worker.py"
 RUNNER

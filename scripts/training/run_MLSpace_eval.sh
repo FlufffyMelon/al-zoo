@@ -2,7 +2,7 @@
 
 set -e
 
-cd /home/jovyan/semenchuk/GOLF-pyg/scripts/training
+cd /home/jovyan/semenchuk/al-zoo/scripts/training
 
 # Find and source conda
 if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
@@ -24,10 +24,11 @@ fi
 
 # Activate environment
 conda activate golf_env
+pip install clearml==1.16.5
 
 mkdir -p logs
 
 # Run training
 # ./run.sh 0 evaluate_neural.yaml &> logs/log_baseline_large_eval.txt
-# ./run.sh 0 evaluate_mve.yaml &> logs/log_baseline_mve_large_eval.txt
-./run.sh 0 evaluate_deep_evidential.yaml &> logs/log_baseline_deep_evidential_large_eval.txt
+./run.sh 0 evaluate_mve.yaml &> logs/log_golf_mve_large_eval.txt
+# ./run.sh 0 evaluate_deep_evidential.yaml &> logs/log_baseline_deep_evidential_large_eval.txt

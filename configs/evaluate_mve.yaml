@@ -14,14 +14,14 @@ verbose: false
 # project_name: dimenet-GOLF-evaluation
 # exp_name: dimenet-GOLF-mve-short
 project_name: nabla-large-evaluation
-exp_name: baseline_dimenetplusplus_mve_eval
+exp_name: golf_dimenetplusplus_mve_eval
 logging_tcp_client: false
 
 # Paths
-db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
-checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/nabla_large_checkpoints/dimenet-baseline-mve/
+db_path: /home/jovyan/semenchuk/al-zoo/data/test_trajectories_initial.lmdb
+checkpoint_path: /home/jovyan/semenchuk/al-zoo/checkpoints/dimenet-baseline-mve/golf
 agent_path:
-  - ${checkpoint_path}/full_cp_epoch_500_nnp
+  - ${checkpoint_path}/full_cp_epoch_20_nnp
 remap: True
 evaluation_config_path: ${checkpoint_path}/evaluation_config.json
 evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
@@ -30,8 +30,8 @@ results_db_path: ${checkpoint_path}/results.lmdb
 # Server parameters
 # redis_host: 10.233.30.252
 # redis_port: 6380
-redis_host: 10.232.168.199
-redis_port: 6381
+redis_host: 10.232.168.117
+redis_port: 6380
 
 defaults:
   - _self_
@@ -39,6 +39,7 @@ defaults:
   - policy: lbfgs_evaluate.yaml
   - model: dimenetplusplus_mve.yaml
   - actor: actor_mve.yaml
+  - logger: clearml_logger.yaml
 
 
 # need this to set working dir as current dir

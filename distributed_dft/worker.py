@@ -59,7 +59,6 @@ def get_dft_forces_energy(mol):
         forces = -np.array(gradient) / PSI4_BOHR2ANGSTROM
         return energy, forces
     except SCFConvergenceError:
-        # Set energy to some threshold if SOSCF does not converge
         return None, None
     finally:
         psi4.core.clean()

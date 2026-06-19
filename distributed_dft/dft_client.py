@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import pickle
+import shutil
 import subprocess
 import traceback
 import uuid
@@ -70,6 +71,14 @@ def run_dft_worker(
     task_path = os.path.join(temp_dir, f"dft_task_{client_id}_{unique_id}.pkl")
     result_path = os.path.join(temp_dir, f"dft_result_{client_id}_{unique_id}.pkl")
 
+    # Per-call psi4 scratch subdir, cleaned up by the parent after the subprocess
+    # returns so leftover scratch never accumulates even if the child crashes.
+    base_scratch = os.environ.get("PSI4_SCRATCH_DIR")
+    call_scratch = None
+    if base_scratch:
+        call_scratch = os.path.join(base_scratch, f"{client_id}_{unique_id}")
+        os.makedirs(call_scratch, exist_ok=True)
+
     # Write task data
     with open(task_path, "wb") as f:
         pickle.dump(task, f)
@@ -93,10 +102,9 @@ def run_dft_worker(
         env["MKL_NUM_THREADS"] = str(num_threads)
         env["OPENBLAS_NUM_THREADS"] = str(num_threads)
 
-        # Propagate per-instance Psi4 scratch directory if set
-        scratch_dir = os.environ.get("PSI4_SCRATCH_DIR")
-        if scratch_dir:
-            env["PSI4_SCRATCH_DIR"] = scratch_dir
+        # Point the child at its dedicated per-call scratch subdir
+        if call_scratch:
+            env["PSI4_SCRATCH_DIR"] = call_scratch
 
         # Run the DFT worker as a subprocess
         completed_process = subprocess.run(
@@ -140,13 +148,19 @@ def run_dft_worker(
                 )
             else:
                 logger.warning(
-                    f"Client {client_id}: Task {conf_id} (step={stp}) did not converge"
+                    f"FAIL_SCF Client {client_id}: Task {conf_id} (step={stp}) did not converge (returncode 0, energy None)"
                 )
+        else:
+            elapsed_time = time.time() - start_time
+            logger.error(
+                f"FAIL_CRASH Client {client_id}: Task {conformation_id} (step={step}) subprocess exited with returncode {completed_process.returncode} after {elapsed_time:.2f} seconds"
+            )
+            logger.debug(f"Worker stdout tail:\n{completed_process.stdout[-2000:]}")
     except subprocess.TimeoutExpired as e:
         # Handle calculation timeout
         elapsed_time = time.time() - start_time
         logger.error(
-            f"Client {client_id}: DFT calculation timed out for task {conformation_id} (step={step}) after {elapsed_time:.2f} seconds: {e}"
+            f"FAIL_TIMEOUT Client {client_id}: DFT calculation timed out for task {conformation_id} (step={step}) after {elapsed_time:.2f} seconds: {e}"
         )
         if e.stdout is not None:
             logger.debug(f"Worker stdout:\n{e.stdout.decode('utf-8')}")
@@ -160,10 +174,12 @@ def run_dft_worker(
         )
         logger.debug(traceback.format_exc())
 
-    # Clean up temporary files
+    # Clean up temporary files and this call's scratch directory
     try:
         os.remove(task_path)
         os.remove(result_path)
+        if call_scratch is not None:
+            shutil.rmtree(call_scratch, ignore_errors=True)
     except Exception as e:
         logger.error(f"Client {client_id}: Error cleaning up temporary files: {e}")
         pass

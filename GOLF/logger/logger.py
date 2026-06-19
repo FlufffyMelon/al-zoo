@@ -1,4 +1,5 @@
 import json
+import numbers
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -8,13 +9,90 @@ import wandb
 from tabulate import tabulate
 
 
+class WandbBackend:
+    """Logs experiment data to Weights & Biases."""
+
+    def init(
+        self, project_name: str, exp_name: Optional[str], experiment_folder: Path
+    ) -> None:
+        wandb.login()
+        wandb.init(project=project_name, name=exp_name, save_code=True, config={})
+
+    def log_config(self, config: Dict[str, Any]) -> None:
+        wandb.config.update(config, allow_val_change=True)
+
+    def watch_model(self, model: Any) -> None:
+        wandb.watch(model)
+
+    def log_metrics(self, metrics: Dict[str, Any]) -> None:
+        wandb.log(metrics)
+
+    def finish(self) -> None:
+        wandb.finish()
+
+
+class ClearMLBackend:
+    """Logs experiment data to ClearML.
+
+    ClearML's ``report_scalar`` needs an explicit iteration; to mirror wandb's
+    auto-incrementing step (the training code never passes a step), we keep an
+    internal monotonic counter bumped once per ``log_metrics`` call.
+    """
+
+    def __init__(self) -> None:
+        self._task = None
+        self._logger = None
+        self._step = 0
+
+    def init(
+        self, project_name: str, exp_name: Optional[str], experiment_folder: Path
+    ) -> None:
+        from clearml import Task
+
+        self._task = Task.init(
+            project_name=project_name,
+            task_name=exp_name or "training",
+            reuse_last_task_id=False,
+        )
+        self._logger = self._task.get_logger()
+
+    def log_config(self, config: Dict[str, Any]) -> None:
+        self._task.connect(config)
+
+    def watch_model(self, model: Any) -> None:
+        # ClearML auto-binds PyTorch; there is no explicit gradient-watch hook.
+        pass
+
+    def log_metrics(self, metrics: Dict[str, Any]) -> None:
+        for key, value in metrics.items():
+            if not isinstance(value, numbers.Number):
+                continue
+            if "/" in key:
+                title, series = key.split("/", 1)
+            else:
+                title, series = "metrics", key
+            self._logger.report_scalar(
+                title=title, series=series, value=float(value), iteration=self._step
+            )
+        self._step += 1
+
+    def finish(self) -> None:
+        if self._task is not None:
+            self._task.close()
+
+
 class Logger:
     def __init__(
         self,
         keep_n_episodes: int,
         project_name: str,
         experiment_folder: Path,
+        backend: Any,
+        exp_name: Optional[str] = None,
+        watch_model: bool = False,
     ):
+        self.backend = backend
+        self._watch_model = watch_model
         self.experiment_folder = Path(experiment_folder)
         self.experiment_folder.mkdir(parents=True, exist_ok=True)
         self.config_file = self.experiment_folder / "config.json"
@@ -45,7 +123,7 @@ class Logger:
             maxlen=keep_n_episodes
         )
 
-        wandb.init(project=project_name, save_code=True, config={})
+        self.backend.init(project_name, exp_name, self.experiment_folder)
 
     def _get_metric_data(self) -> List[Tuple[str, deque[float]]]:
         """Return list of (name, data) pairs for all tracked metrics."""
@@ -75,8 +153,22 @@ class Logger:
         ]
 
     def log_dict(self, metrics: Dict[str, Any]) -> None:
-        """Log metrics dictionary to wandb."""
-        wandb.log(metrics)
+        """Log metrics dictionary to the active backend."""
+        self.backend.log_metrics(metrics)
+
+    def log_config(self, config: Dict[str, Any]) -> None:
+        """Record the run's hyperparameter configuration."""
+        self.backend.log_config(config)
+
+    def watch_model(self, model: Any) -> None:
+        """Register the model for gradient/parameter tracking, if enabled.
+
+        Disabled by default: checkpoints already land in the experiment folder,
+        so weight logging to the experiment tracker is usually redundant.
+        """
+        if not self._watch_model:
+            return
+        self.backend.watch_model(model)
 
     def log(
         self,
