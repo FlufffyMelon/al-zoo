@@ -1,0 +1,2 @@
+id	commit	branch	hypothesis	finetune	eval	success_pct	avg_pct_opt_energy	decision	notes
+exp00	cfeaae1	ar-base	unmodified baseline (in-sim control)	pending	pending	-	-	-	control run; defines the in-sim reference for all deltas
