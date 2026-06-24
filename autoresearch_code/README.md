@@ -87,12 +87,17 @@ isolated dir outside the synced tree and runs from there** — never from the li
 synced working copy. This decouples a running job from (a) later mutagen syncs
 when I roll back / start the next experiment, and (b) other concurrent jobs.
 
-Locations on the cluster (all OUTSIDE the synced repo, so nothing heavy ever
-syncs back to the laptop):
-- isolated checkout: `/home/jovyan/semenchuk/ar_worktrees/<expNN>` (clone @ commit)
-- run outputs (checkpoints, logs, metrics.json): `/home/jovyan/semenchuk/ar_runs/<expNN>`
+Locations on the cluster:
+- **run outputs** (checkpoints, logs, metrics.json): `autoresearch_code/runs/<expNN>`
+  **inside the repo** (mirrors the legacy `autoresearch/runs/` layout). This path is
+  gitignored AND mutagen-excluded, so the heavy files stay on the cluster — they
+  never sync to the laptop or get committed, but they live with the project.
+- **isolated code checkout**: `/home/jovyan/semenchuk/ar_worktrees/<expNN>`
+  (clone @ commit), kept OUTSIDE the repo on purpose — it's a full clone of al-zoo,
+  so it must not be synced, committed, or nested inside `.git`.
 
-I read results via `ssh sr006 'cat /home/jovyan/semenchuk/ar_runs/<expNN>/metrics.json'`.
+I read results via
+`ssh sr006 'cat /home/jovyan/semenchuk/al-zoo/autoresearch_code/runs/<expNN>/metrics.json'`.
 
 ## The loop (human-in-the-loop)
 
@@ -130,9 +135,12 @@ autoresearch_code/
   experiments.tsv    source-of-truth results table (id, commit hash, decision, metrics)
   run_finetune.sh    generic clone-isolated finetune binary (env-driven)
   run_eval.sh        generic clone-isolated DFT-eval binary (env-driven)
+  parse_finetune.py  finetune-log parser -> efficiency metrics (conv_epochs/iters/ft_min)
   submit.py          registers finetune/eval jobs on MLSpace (client_lib.Job)
   experiments/<id>/  per-experiment finetune.sh + eval.sh wrappers
+  runs/<id>/         run outputs (gitignored + mutagen-excluded; cluster-only contents)
 ```
 
-Heavy runtime (`ar_worktrees/`, `ar_runs/`) lives on the cluster only, outside the
-synced repo — intentionally not in this tree.
+`runs/<id>/` holds the heavy outputs (checkpoints, logs, metrics.json) next to the
+project but out of git/mutagen. The throwaway code checkout (`ar_worktrees/`) stays
+fully outside the repo on the cluster.

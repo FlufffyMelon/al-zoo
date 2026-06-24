@@ -17,7 +17,8 @@ REPO=/home/jovyan/semenchuk/al-zoo
 : "${AR_AGENT_PATH:?AR_AGENT_PATH must be set}"
 
 WT=/home/jovyan/semenchuk/ar_worktrees/$AR_EXP_ID
-RUN_DIR=${AR_RUN_DIR:-/home/jovyan/semenchuk/ar_runs/$AR_EXP_ID}
+# Run outputs in-repo (gitignored + mutagen-excluded); see run_finetune.sh.
+RUN_DIR=${AR_RUN_DIR:-$REPO/autoresearch_code/runs/$AR_EXP_ID}
 
 # Reuse the finetune's checkout if still present; otherwise recreate it.
 if [ ! -d "$WT/.git" ]; then

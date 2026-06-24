@@ -14,8 +14,13 @@ REPO=/home/jovyan/semenchuk/al-zoo
 : "${AR_EXP_ID:?AR_EXP_ID must be set}"
 : "${AR_COMMIT:?AR_COMMIT must be set}"
 
+# Run OUTPUTS live in-repo under autoresearch_code/runs/<id> (mirrors the legacy
+# autoresearch/runs layout) — gitignored AND mutagen-excluded, so the heavy
+# checkpoints/logs never sync to the laptop or get committed.
+# The throwaway commit-pinned code checkout (WT) stays OUTSIDE the repo: it is a
+# full clone of al-zoo and must not be synced, committed, or nested in .git.
 WT=/home/jovyan/semenchuk/ar_worktrees/$AR_EXP_ID
-RUN_DIR=${AR_RUN_DIR:-/home/jovyan/semenchuk/ar_runs/$AR_EXP_ID}
+RUN_DIR=${AR_RUN_DIR:-$REPO/autoresearch_code/runs/$AR_EXP_ID}
 mkdir -p "$(dirname "$WT")" "$RUN_DIR"
 
 # Fresh, independent checkout pinned to the experiment's commit.

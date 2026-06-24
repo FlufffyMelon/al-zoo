@@ -43,3 +43,6 @@ scripts/training/logs/
 autoresearch/experiments
 autoresearch/runs
 autoresearch/results.tsv
+# Code-level autoresearch: keep run outputs (logs/checkpoints/metrics) in-repo
+# but out of git — only the wrappers + experiments.tsv are tracked.
+autoresearch_code/runs
