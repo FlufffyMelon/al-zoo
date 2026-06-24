@@ -46,11 +46,11 @@ else
 fi
 
 conda activate golf_env
-pip install clearml==1.16.5
 
-if [ -f "$REPO/scripts/training/.clearml_env" ]; then
-    source "$REPO/scripts/training/.clearml_env"
-fi
+# Logging: wandb OFFLINE (no internet on the cluster; ClearML quota exhausted).
+# Backend choice is metric-neutral — it does not touch the eval computation.
+export WANDB_MODE=offline
+export WANDB_DIR=$RUN_DIR
 
 export PYTHONPATH=$WT:$PYTHONPATH
 

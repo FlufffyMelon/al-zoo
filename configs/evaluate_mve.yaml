@@ -39,7 +39,7 @@ defaults:
   - policy: lbfgs_evaluate.yaml
   - model: dimenetplusplus_mve.yaml
   - actor: actor_mve.yaml
-  - logger: clearml_logger.yaml
+  - logger: wandb_logger.yaml
 
 
 # need this to set working dir as current dir

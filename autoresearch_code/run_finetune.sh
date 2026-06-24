@@ -45,13 +45,12 @@ else
 fi
 
 conda activate golf_env
-pip install clearml==1.16.5
 
-# ClearML credentials (batch job has a different $HOME than the interactive
-# session). Source the untracked env file from the canonical repo if present.
-if [ -f "$REPO/scripts/training/.clearml_env" ]; then
-    source "$REPO/scripts/training/.clearml_env"
-fi
+# Logging: wandb in OFFLINE mode (the cluster has no internet, and ClearML's quota
+# is exhausted — it only spammed the logs). Offline runs write to $WANDB_DIR/wandb
+# inside the run dir; nothing is uploaded.
+export WANDB_MODE=offline
+export WANDB_DIR=$RUN_DIR
 
 # Run from the isolated checkout so `import GOLF` resolves to the pinned code.
 export PYTHONPATH=$WT:$PYTHONPATH

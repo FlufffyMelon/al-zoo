@@ -30,7 +30,7 @@ defaults:
   - data: GOLF_dataloader.yaml
   - trainer: mve_warmup_cosine_trainer.yaml
   - model: dimenetplusplus_mve.yaml
-  - logger: clearml_logger.yaml
+  - logger: wandb_logger.yaml
   - actor: actor_mve.yaml
   - _self_
 
