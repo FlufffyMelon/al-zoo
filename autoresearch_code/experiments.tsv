@@ -1,2 +1,2 @@
 id	commit	branch	hypothesis	finetune	eval	success_pct	avg_pct_opt_energy	conv_epochs	iters	ft_min	decision	notes
-exp00	cfeaae1	ar-base	unmodified baseline (in-sim control)	running	pending	-	-	-	-	-	-	control run; defines the in-sim reference for all deltas (accuracy AND conv_epochs/iters/ft_min); job lm-mpi-job-ea7814cd-1b0f-4bbe-8e8e-7efc280de447
+exp00	cfeaae1	ar-base	unmodified baseline (in-sim control)	done	running	-	-	ref	11750	40.1	-	control; finetune ran 50/50, ckpt intact (MLSpace job Failed only at clearml-exit teardown — fixed for future runs via offline wandb); reference final al_eval/force_mae=4.90e-4 (best 4.83e-4@ep5); ft_job ea7814cd, eval_job 681bffa7
