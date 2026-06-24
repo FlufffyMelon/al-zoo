@@ -36,7 +36,7 @@ class OptimizationWrapper(BasicEnv):
         self.negative_rewards_counter = np.zeros(self.n_parallel)
         self.verbose = verbose
 
-        assert mode in ["train", "eval"], "Unknown mode!"
+        assert mode in ["train", "eval", "calibration"], "Unknown mode!"
         self.mode = mode
 
         # Local per-rank capacity: divide total capacity across ranks (distribute remainder to lowest ranks)
@@ -86,6 +86,10 @@ class OptimizationWrapper(BasicEnv):
             dones[
                 self.negative_rewards_counter >= self.max_num_negative_rewards
             ] = True
+        elif self.mode == "calibration":
+            # No DFT submissions during calibration; trajectories still terminate
+            # via optimization_converged|TL so episodes complete normally.
+            should_calculate_dft = np.zeros(len(self.molecules), dtype=bool)
 
         if self.verbose:
             print(f"Should calculate DFT: {should_calculate_dft}")

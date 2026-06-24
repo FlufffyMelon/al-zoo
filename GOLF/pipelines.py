@@ -11,6 +11,7 @@ import redis
 import json
 from GOLF.data import collect_new_conformations
 from GOLF.uncertainty import NeuralOracle
+from GOLF.uncertainty.calibration import calibrate_threshold, apply_calibrated_threshold
 from GOLF.evaluate import evaluate_during_training
 from GOLF.utils import recollate_batch
 from hydra.utils import instantiate
@@ -250,6 +251,26 @@ def train_GOLF(cfg: DictConfig):
         # Ensure all ranks wait for evaluation before proceeding to collection
         if world_size > 1:
             dist.barrier()
+
+        # --- Adaptive threshold calibration (keeps DFT flag-rate ~constant as the
+        # model grows more confident; otherwise collection time blows up). ---
+        if cfg.get("calibration", None) is not None and cfg.calibration.get("enabled", False):
+            if local_rank == 0:
+                print(f"[Iteration {iteration}] Calibrating uncertainty threshold...")
+            threshold = calibrate_threshold(
+                policy=policy, actor=actor, surrogate_oracle=surrogate_oracle, env=env,
+                num_episodes=cfg.calibration.num_episodes,
+                target_quantile=cfg.calibration.target_quantile,
+                signal=cfg.calibration.get("signal", "force"),
+                cos_threshold=cfg.calibration.get("cos_threshold", None),
+            )
+            apply_calibrated_threshold(surrogate_oracle, threshold, signal=cfg.calibration.get("signal", "force"))
+            if local_rank == 0 and logger is not None:
+                logger.log({"al_train/calibration/threshold": threshold,
+                            "epoch": iteration * cfg.num_epochs_per_update})
+                print(f"[Iteration {iteration}] Calibrated threshold: {threshold:.3e}")
+            if world_size > 1:
+                dist.barrier()
 
         active_genuine_oracle = train_genuine_oracle
 

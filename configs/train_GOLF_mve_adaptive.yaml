@@ -1,0 +1,96 @@
+# Final MVE recipe (identical to train_GOLF_mve_final.yaml) PLUS adaptive
+# uncertainty-threshold calibration. Before each AL cycle the threshold is
+# recalibrated to the 95th percentile of per-trajectory force-variance maxima,
+# preventing collection-time blow-up as the model grows more confident.
+
+job_type: GOLF
+
+# ==============================================================================
+# Final real-AL run with the autoresearch-tuned recipe (sim winner exp28).
+# Tuned in simulation; this validates the recipe in a real active-learning run
+# at the same 10k-conformation scale as the prev_al reference.
+#
+# Winning recipe vs prev_al baseline:
+#   replay_buffer_sample_pct  0.5  -> 1.0   (biggest single win)
+#   num_epochs_per_update     5    -> 24
+#   base_dataset_samples      10k  -> 50k   (still-climbing axis)
+#   base_lr                   stays 5e-5 (trainer YAML default 1e-5 is overridden below)
+# ==============================================================================
+
+# --- Active-learning cycle -----------------------------------------------------
+# 10000 new conformations total, 500 per cycle -> 20 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 480 // 24 = 20
+#   -> 20 cycles * 500 confs/cycle = 10000 = max_total_conformations (buffer full)
+num_training_episodes_per_update: 500
+max_total_conformations: 10000
+num_epochs_per_update: 24
+max_epochs_num: 480
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_mve_adaptive_buf1_bs50k_epc24_q95
+
+# --- Dataloader paths (nabla_large on sr006) ----------------------------------
+db_path: /home/jovyan/semenchuk/al-zoo/data/train_large_fn10.lmdb
+eval_db_path: /home/jovyan/semenchuk/al-zoo/data/test_trajectories_initial.lmdb
+log_dir: /home/jovyan/semenchuk/al-zoo/results
+
+# Checkpoint parameters: start from the nabla_large MVE baseline (epoch 500).
+load_baseline:
+  - /home/jovyan/semenchuk/al-zoo/checkpoints/dimenet-baseline-mve/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+# Redis that the DFT workers are attached to. Set to wherever the trainer can
+# reach the reaper/redis head (sr006 runs redis on 6380 in the current setup).
+redis_host: 10.232.168.117
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: mve_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_mve.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve.yaml
+  - surrogate_oracle: mve_oracle.yaml
+  - calibration: adaptive
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+# _self_ is last in `defaults`, so these win over data/ and trainer/ defaults.
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 50000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

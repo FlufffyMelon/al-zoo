@@ -1,0 +1,10 @@
+# Adaptive uncertainty-threshold calibration. Before each AL cycle, run a short
+# no-DFT pass to measure the current distribution of the MVE force-variance
+# signal and set the DFT-flag threshold to its `target_quantile`. Recalibrating
+# each cycle keeps the flag-rate ~constant as the model grows more confident,
+# preventing collection-time blow-up.
+enabled: true
+num_episodes: 256
+target_quantile: 0.95
+signal: force          # which MVE signal to calibrate: "force" or "energy"
+cos_threshold: null    # cosine-sim gate; null = disabled (correct for MVE oracle)

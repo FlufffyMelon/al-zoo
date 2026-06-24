@@ -1,5 +1,6 @@
 import json
 import numbers
+import os
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,8 +16,16 @@ class WandbBackend:
     def init(
         self, project_name: str, exp_name: Optional[str], experiment_folder: Path
     ) -> None:
-        wandb.login()
-        wandb.init(project=project_name, name=exp_name, save_code=True, config={})
+        mode = os.environ.get("WANDB_MODE", "online")
+        if mode == "online":
+            wandb.login()
+        wandb.init(
+            project=project_name,
+            name=exp_name,
+            save_code=True,
+            config={},
+            mode=mode,
+        )
 
     def log_config(self, config: Dict[str, Any]) -> None:
         wandb.config.update(config, allow_val_change=True)
