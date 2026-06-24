@@ -1,2 +1,2 @@
-id	commit	branch	hypothesis	finetune	eval	success_pct	avg_pct_opt_energy	decision	notes
-exp00	cfeaae1	ar-base	unmodified baseline (in-sim control)	running	pending	-	-	-	control run; defines the in-sim reference for all deltas; job lm-mpi-job-ea7814cd-1b0f-4bbe-8e8e-7efc280de447
+id	commit	branch	hypothesis	finetune	eval	success_pct	avg_pct_opt_energy	conv_epochs	iters	ft_min	decision	notes
+exp00	cfeaae1	ar-base	unmodified baseline (in-sim control)	running	pending	-	-	-	-	-	-	control run; defines the in-sim reference for all deltas (accuracy AND conv_epochs/iters/ft_min); job lm-mpi-job-ea7814cd-1b0f-4bbe-8e8e-7efc280de447

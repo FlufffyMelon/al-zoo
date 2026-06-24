@@ -25,6 +25,28 @@ DFT, so eval `success_pct` is comparable **across experiments**; compare every
 experiment against the in-sim control (`exp00`, the unmodified baseline) and each
 other, not against the real-AL number above.
 
+## Efficiency / cost axis (secondary)
+
+**Accuracy is the priority. Speed is a tie-breaker, never an override.** A real
+accuracy win is kept regardless of cost; speed only decides between runs that are
+accuracy-equivalent (within eval noise).
+
+Don't reduce "speed" to wall-clock seconds — that number is confounded by cluster
+load, the co-located neighbours on the node, and hardware, so a delta in it is not
+attributable to the code change. Measure learning speed with **hardware-independent**
+quantities and keep wall-time only as a coarse compute-cost flag:
+
+| Column | What it is | Why it's representative |
+|---|---|---|
+| `conv_epochs` | epochs (cycles) to reach the **control's final validation force_mae** | the headline learning-speed number; same target for every run, so directly comparable. In-sim eval is per-cycle (`eval_freq=1` = every 24 epochs), so resolution is cycle-granular |
+| `iters` | total gradient steps at end (`trainer.total_it`) | deterministic given the code; insulated from wall-clock noise. Reflects work done per epoch (e.g. a heavier loss or more replay samples raises iters/epoch) |
+| `ft_min` | finetune wall-clock minutes | coarse, noisy **compute-cost** flag only — never the basis for keep/discard on its own |
+
+Decision rule (applied in `experiments.tsv`):
+1. **success_pct first.** Meaningful accuracy gain over `exp00` → keep, whatever the cost.
+2. **Accuracy within noise → prefer faster learning:** fewer `conv_epochs`, then fewer `iters`.
+3. `ft_min` is a tiebreaker and a cost-watch: flag changes that blow up compute for no accuracy gain.
+
 ## What is editable vs fixed
 
 | Editable (the "train.py" of GOLF) | Fixed (the "prepare.py" / judge) |

@@ -5,6 +5,13 @@ The lab notebook for this autoresearch effort. Target: raise eval **success_pct*
 becomes one `expNN` (one commit off `ar-base`). Keep changes minimal and isolated
 so a win is attributable to a single lever.
 
+Efficiency is a **secondary** axis (see README "Efficiency / cost axis"): record
+`conv_epochs` (cycles to the control's final val force_mae), `iters`, and `ft_min`
+for every run, but **accuracy decides keep/discard** — speed only breaks ties
+between accuracy-equivalent runs. Ideas that primarily target *faster* convergence
+(rather than higher accuracy) are tagged ⚡ below; a ⚡ idea is a `keep` only if it
+holds accuracy AND cuts `conv_epochs`/`iters`.
+
 This file is iterated as results come in: promote what works toward the baseline,
 prune dead ends, add new directions the data suggests.
 
@@ -34,12 +41,14 @@ prune dead ends, add new directions the data suggests.
    real AL, and a smoother loss landscape in sim.
 
 ### Tier 2 — optimization dynamics
-4. **Optimizer reset policy.** `reset_optimizer_per_cycle` — test carry-over vs
+4. **Optimizer reset policy.** ⚡ `reset_optimizer_per_cycle` — test carry-over vs
    reset of AdamW moments across AL cycles (the scheduler already restarts).
+   Carry-over may converge in fewer cycles.
 5. **Weight averaging.** EMA / SWA of model weights over the last epochs of each
    cycle; eval the averaged weights. Cheap, often a free win on stability.
-6. **Scheduler shape.** Replace warmup→cosine-restart with a flatter or
-   one-cycle profile; test `warmup_fraction` and `min_lr` in code.
+6. **Scheduler shape.** ⚡ Replace warmup→cosine-restart with a flatter or
+   one-cycle profile; test `warmup_fraction` and `min_lr` in code. Primary lever
+   for reaching target val force_mae in fewer epochs.
 
 ### Tier 3 — architecture (MVE head & readout)
 7. **Separate variance head.** Decouple the variance predictor from the mean
