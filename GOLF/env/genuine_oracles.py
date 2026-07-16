@@ -72,8 +72,16 @@ class DFTOracle:
         # In non-eval mode, filter out failed calculations (None energies) or force shape mismatches
         if not eval:
             valid_results = [res for res in valid_results if res[1] is not None]
-            if not valid_results:
-                return [], [], [], []
+
+        # Guard against an empty batch (e.g. every DFT task timed out): zip(*[]) would
+        # otherwise raise "not enough values to unpack" and crash the whole run.
+        if not valid_results:
+            print(
+                "No valid DFT results in this batch (all calculations failed or timed out); "
+                "returning an empty batch.",
+                flush=True,
+            )
+            return [], [], [], []
 
         conformation_ids, energies, obs, _, initial_energies = zip(*valid_results)
 
