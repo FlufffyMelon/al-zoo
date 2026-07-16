@@ -10,6 +10,37 @@ if __name__ == "__main__":
     if pkg_parent not in sys.path:
         sys.path.insert(0, pkg_parent)
 
+
+def _early_thread_cap():
+    """Cap BLAS/OpenMP thread pools BEFORE importing numpy/psi4.
+
+    These libraries read OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS at
+    import time and size their thread pools then. Setting them later (as main()
+    did) is too late — the pools already spun up ~15 threads and oversubscribed
+    the CPU, causing 600s DFT timeouts. Parse --num_threads manually here since
+    argparse has not run yet at module load.
+    """
+    n = "8"
+    argv = sys.argv[1:]
+    for i, tok in enumerate(argv):
+        if tok == "--num_threads" and i + 1 < len(argv):
+            n = argv[i + 1]
+            break
+        if tok.startswith("--num_threads="):
+            n = tok.split("=", 1)[1]
+            break
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = n
+
+
+_early_thread_cap()
+
 import numpy as np
 import psi4
 from psi4 import SCFConvergenceError

@@ -39,7 +39,7 @@ REMOTE_REDIS_PORT="${REMOTE_REDIS_PORT:-6380}"  # Redis port on sr006
 LOCAL_REDIS_PORT="${LOCAL_REDIS_PORT:-6381}"     # tunneled port on the CPU machine
 NUM_WORKERS="${NUM_WORKERS:-12}"
 THREADS_PER_WORKER="${THREADS_PER_WORKER:-8}"
-DFT_TIMEOUT="${DFT_TIMEOUT:-600}"
+DFT_TIMEOUT="${DFT_TIMEOUT:-1200}"
 PSI4_MEMORY="${PSI4_MEMORY:-8 GB}"
 CONDA_ENV="${CONDA_ENV:-golf_dft_env}"
 
@@ -293,6 +293,14 @@ rm -rf "\$PSI4_SCRATCH_DIR"
 mkdir -p "\$PSI4_SCRATCH_DIR"
 export PSI4_MEMORY="${PSI4_MEMORY}"
 export PYTHONPATH="\$DEPLOY_DIR"
+
+# Cap thread pools for the client process and any child it spawns, so BLAS/OpenMP
+# honour the per-worker budget from import time (prevents CPU oversubscription).
+export OMP_NUM_THREADS="\$THREADS"
+export MKL_NUM_THREADS="\$THREADS"
+export OPENBLAS_NUM_THREADS="\$THREADS"
+export NUMEXPR_NUM_THREADS="\$THREADS"
+export VECLIB_MAXIMUM_THREADS="\$THREADS"
 
 exec python "\$DEPLOY_DIR/distributed_dft/dft_client.py" \\
     --redis-host localhost \\
