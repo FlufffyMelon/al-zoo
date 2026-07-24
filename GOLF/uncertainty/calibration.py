@@ -24,6 +24,8 @@ from GOLF.utils import recollate_batch
 _SIGNAL_TO_INFO_KEY = {
     "force": "force_magnitude_dispersion",
     "energy": "energy_dispersion",
+    "epistemic": "epistemic_dispersion",
+    "aleatoric": "aleatoric_dispersion",
 }
 
 
@@ -207,20 +209,19 @@ def apply_calibrated_threshold(surrogate_oracle, threshold: float, signal: str =
     Parameters
     ----------
     surrogate_oracle:
-        MVEOracle (or compatible) instance with ``force_threshold_strategy``
-        and/or ``energy_threshold_strategy`` attributes.
+        MVEOracle (``force``/``energy``) or DeepEvidentialOracle
+        (``epistemic``/``aleatoric``) instance with a
+        ``{signal}_threshold_strategy`` attribute.
     threshold:
         The calibrated threshold value returned by ``calibrate_threshold``.
     signal:
-        ``"force"`` or ``"energy"`` — selects which strategy to update.
+        One of the keys in ``_SIGNAL_TO_INFO_KEY`` — selects which
+        ``{signal}_threshold_strategy`` to update.
     """
-    if signal == "force":
-        strategy = getattr(surrogate_oracle, "force_threshold_strategy", None)
-    elif signal == "energy":
-        strategy = getattr(surrogate_oracle, "energy_threshold_strategy", None)
-    else:
-        raise ValueError(f"Unknown signal '{signal}'. Choose 'force' or 'energy'.")
+    if signal not in _SIGNAL_TO_INFO_KEY:
+        raise ValueError(f"Unknown signal '{signal}'. Choose from {list(_SIGNAL_TO_INFO_KEY)}")
 
+    strategy = getattr(surrogate_oracle, f"{signal}_threshold_strategy", None)
     if strategy is None:
         return  # strategy not configured; silently skip
     strategy.threshold = threshold

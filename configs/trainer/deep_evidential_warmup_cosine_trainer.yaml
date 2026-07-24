@@ -1,0 +1,45 @@
+_target_: GOLF.train.GOLFTrainer
+
+# Deep-evidential trainer using the SAME per-cycle LR schedule as the tuned MVE
+# recipe (WarmupCosineSchedulerWithRestart, base_lr 5e-5) so the MVE and DE prod
+# runs differ only in the uncertainty head, not the optimisation schedule. The
+# DE-native losses (L1 energy + NLLLossDeepEvidential force) are kept unchanged.
+# The restart-per-cycle schedule suits the long 24-epoch AL cycles better than
+# the DE default ReduceLROnPlateau (patience 10 barely triggers within a cycle
+# and never resets between cycles).
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 5e-5
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+# Per-step warmup -> cosine decay, reset at the start of every collection cycle.
+# steps_per_cycle is supplied by the trainer (num_epochs_per_update * num_batches).
+lr_scheduler:
+  _target_: GOLF.utils.schedulers.WarmupCosineSchedulerWithRestart
+  _partial_: true
+  base_lr: 5e-5
+  min_lr: 1.0e-7
+  warmup_lr: 1.0e-8
+  warmup_fraction: 0.1
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.L1AtomwiseLoss
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossDeepEvidential
+    lambda_reg: 0.2
+  reduction: "mean"
+
+energy_loss_coef: 1.0
+force_loss_coef: 0.01
+batch_size: ${batch_size}
+clip_value: 1.0

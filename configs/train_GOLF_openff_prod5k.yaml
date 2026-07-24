@@ -1,0 +1,104 @@
+# Production OpenFF run: same base-100k operating point (sim champion exp19) and
+# AL cadence as the MVE/DE prod runs, but acquisition is driven by our classical-
+# potential criterion instead of a learned uncertainty head.
+#
+# OpenFFOracle scores each proposed step with an OpenFF (classical) force field:
+# it flags a conformation for DFT when the step RAISED the classical energy
+# (energy_delta = E_prev - E_new < 0), i.e. the model moved uphill on the cheap
+# reference surface. No tunable threshold -> adaptive calibration does not apply
+# (calibration: none). The network is a PLAIN DimeNet++ (no MVE/DE head).
+#
+#   replay_buffer_sample_pct       1.0
+#   number_of_base_dataset_samples 100000
+#   num_epochs_per_update          24
+#   base_lr                        5e-5
+
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 5000 new conformations total, 500 per cycle -> 10 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 240 // 24 = 10
+#   -> 10 cycles * 500 confs/cycle = 5000 = max_total_conformations (buffer full)
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_openff_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on sr006) ----------------------------------
+db_path: /home/jovyan/semenchuk/al-zoo/data/train_large_fn10.lmdb
+eval_db_path: /home/jovyan/semenchuk/al-zoo/data/test_trajectories_initial.lmdb
+log_dir: /home/jovyan/semenchuk/al-zoo/results
+
+# Checkpoint parameters: start from the nabla_large PLAIN DimeNet++ baseline (epoch 500).
+load_baseline:
+  - /home/jovyan/semenchuk/al-zoo/checkpoints/dimenet-baseline/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+redis_host: 10.232.168.117
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: openff_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization_openff.yaml
+  - model: dimenetplusplus_oc.yaml
+  - logger: wandb_logger.yaml
+  - actor: single_actor.yaml
+  - surrogate_oracle: openff_oracle.yaml
+  - calibration: none
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+# _self_ is last in `defaults`, so these win over data/ and trainer/ defaults.
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+# Force OpenMM onto the Reference platform (single-threaded, no thread pool).
+#   - platform=null auto-selects CUDA -> creating a CUDA context inside a torchrun
+#     worker that already holds a torch CUDA context aborts natively (SIGABRT).
+#   - platform=CPU works for the eval pass but the CPU platform keeps a thread
+#     pool; once the oracle's _context_cache crosses _MAX_CACHE_SIZE and evicts a
+#     context (`del ctx`), the pool teardown raises a C++ std::terminate
+#     ("terminate called without an active exception") mid training-collection.
+# Reference has no thread pool, so context destruction is safe. Energies for these
+# small molecules are sub-ms, so the single-threaded platform is fast enough.
+surrogate_oracle:
+  platform: Reference
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 44
