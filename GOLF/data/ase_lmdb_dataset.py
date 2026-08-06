@@ -16,6 +16,8 @@ import torch
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
+from .element_references import reference_energy, resolve_element_references
+
 
 class AseLmdbDataset(Dataset):
     def __init__(
@@ -24,6 +26,7 @@ class AseLmdbDataset(Dataset):
         energy_scale: float = 1.0,
         force_scale: float = 1.0,
         transform: Optional[Callable] = None,
+        element_references=None,
     ) -> None:
         from fairchem.core.datasets import AseDBDataset
 
@@ -32,6 +35,9 @@ class AseLmdbDataset(Dataset):
         self.force_scale = force_scale
         self.transform = transform
         self.dataset = AseDBDataset({"src": db_path})
+        # References are in eV like the raw labels, so they are subtracted
+        # before energy_scale is applied (hence scale=1.0 here).
+        self.element_references = resolve_element_references(element_references)
 
     def __len__(self) -> int:
         return len(self.dataset)
@@ -54,7 +60,11 @@ class AseLmdbDataset(Dataset):
         )
 
         try:
-            energy = float(atoms.get_potential_energy()) * self.energy_scale
+            energy = reference_energy(
+                float(atoms.get_potential_energy()),
+                atoms.get_atomic_numbers(),
+                self.element_references,
+            ) * self.energy_scale
             forces = np.asarray(atoms.get_forces(), dtype=float) * self.force_scale
         except (RuntimeError, AttributeError) as err:
             raise ValueError(

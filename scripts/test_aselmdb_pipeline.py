@@ -91,6 +91,48 @@ def main() -> int:
     energies = torch.cat([d.energy for d in samples])
     print(f"      energy (Hartree) min={energies.min():.3f} max={energies.max():.3f}")
 
+    # 1b. Element references must shrink the composition-driven spread in the
+    #     energy target, which is the whole point of subtracting them.
+    n_stat = min(256, len(dataset))
+    referenced = AseLmdbDataset(
+        db_path=args.db_path,
+        energy_scale=EV_TO_HARTREE,
+        force_scale=EV_TO_HARTREE,
+        element_references=True,
+    )
+    raw_per_atom = torch.tensor(
+        [float(dataset[i].energy) / int(dataset[i].natoms[0]) for i in range(n_stat)]
+    )
+    ref_per_atom = torch.tensor(
+        [
+            float(referenced[i].energy) / int(referenced[i].natoms[0])
+            for i in range(n_stat)
+        ]
+    )
+    print(
+        f"      per-atom energy std over {n_stat}: "
+        f"raw={raw_per_atom.std():.4f} referenced={ref_per_atom.std():.4f} Hartree"
+    )
+    assert ref_per_atom.std() < raw_per_atom.std(), (
+        "element references did not reduce energy spread"
+    )
+    # Forces are untouched by referencing (a constant per-element offset has no
+    # position derivative).
+    assert torch.allclose(dataset[0].forces, referenced[0].forces)
+    print("PASS  element references shrink energy spread, leave forces untouched")
+
+    # 1c. The DataLoader forks workers that inherit open LMDB handles.
+    from torch_geometric.loader import DataLoader
+
+    loader = DataLoader(referenced, batch_size=2, num_workers=2)
+    seen = 0
+    for i, b in enumerate(loader):
+        seen += b.num_graphs
+        if i >= 3:
+            break
+    assert seen > 0
+    print(f"PASS  DataLoader with num_workers=2 yields batches ({seen} structures)")
+
     # 2. Env path (used for GOLF rollouts and the replay buffer).
     env = AseLmdbEnv(db_path=args.db_path, n_parallel=args.n, shuffle=False)
     print(f"AseLmdbEnv: db_length={env.get_db_length()}")

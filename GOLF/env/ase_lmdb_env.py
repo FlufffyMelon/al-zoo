@@ -20,12 +20,21 @@ from typing import Optional
 
 import numpy as np
 
+from GOLF.data.element_references import reference_energy, resolve_element_references
+
 from .basic_env import BasicEnv
 from .optimization_wrapper import OptimizationWrapper
 
 
 class AseLmdbMixin:
     """Storage backend for fairchem ``AseDBDataset`` sources."""
+
+    def __init__(self, *args, element_references=None, **kwargs):
+        # Resolved before super().__init__, which calls _open_db().
+        # Must match what the pretraining dataset and the DFT oracle subtract,
+        # or the model trains against a shifting energy target.
+        self.element_references = resolve_element_references(element_references)
+        super().__init__(*args, **kwargs)
 
     def _open_db(self) -> None:
         # Imported lazily: only materials runs need fairchem installed.
@@ -60,8 +69,12 @@ class AseLmdbMixin:
                 "The aselmdb must store labels for GOLF to train against."
             ) from err
 
+        numbers = atoms.get_atomic_numbers()
+        # In eV here; BasicEnv applies energy_scale afterwards.
+        energy = reference_energy(energy, numbers, self.element_references)
+
         return {
-            "numbers": atoms.get_atomic_numbers().tolist(),
+            "numbers": numbers.tolist(),
             "positions": atoms.get_positions().tolist(),
             "cell": np.asarray(atoms.get_cell()).tolist(),
             "pbc": np.asarray(atoms.get_pbc()).tolist(),

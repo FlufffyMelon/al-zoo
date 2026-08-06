@@ -10,6 +10,7 @@ train_dataset:
     shuffle: false
     rank: 0
     world_size: 1
+    element_references: ${element_references}
   replay_buffer:
     _target_: GOLF.data.ReplayBuffer
     max_total_conformations: ${max_total_conformations}
@@ -34,6 +35,7 @@ eval_dataset:
   energy_scale: ${ev_to_hartree}
   force_scale: ${ev_to_hartree}
   transform: null
+  element_references: ${element_references}
 
 eval_distributed_sampler:
   _target_: torch.utils.data.distributed.DistributedSampler

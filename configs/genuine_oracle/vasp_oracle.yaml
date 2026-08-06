@@ -5,10 +5,17 @@ redis_conn:
     host: ${redis_host}
     port: ${redis_port}
 
-# No atomization-energy subtraction. The list used by dft_oracle.yaml holds
-# isolated-atom energies for psi4 wb97x-d/def2-svp and is meaningless for VASP
-# PBE; the MPTrj aselmdb already stores uncorrected total energies.
-atomrefs: null
+# The same per-element references the dataset and env subtract, so freshly
+# computed VASP energies land on the identical scale as the training labels.
+# (The list in dft_oracle.yaml is psi4 wb97x-d/def2-svp isolated-atom energies
+# and is meaningless for VASP PBE.)
+#
+# DFTOracle receives Hartree from vasp_worker, so the eV coefficients are scaled
+# here — unlike the dataset/env, which reference in eV before energy_scale.
+atomrefs:
+    _target_: GOLF.data.load_element_references
+    path: null
+    scale: ${ev_to_hartree}
 
 verbose: false
 # Plane-wave SCF on a periodic cell is far slower than the molecular psi4

@@ -1,0 +1,52 @@
+_target_: GOLF.train.GOLFTrainer
+
+# Supervised pretraining trainer for the EquiformerV3 MVE model.
+#
+# Differs from equiformer_v3_mve_trainer.yaml (the GOLF-stage trainer) only in
+# the scheduler: the resettable WarmupCosineSchedulerWithRestart needs
+# `resettable_steps_per_cycle`, which train_GOLF supplies per collection cycle
+# and train_baseline does not — using it here fails the assert in
+# GOLFTrainer.__init__. OneCycleLR is the per-step schedule train_baseline
+# wires up (via onecycle_steps_per_epoch / onecycle_epochs).
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 5.0e-5
+  weight_decay: 0.001
+  betas: [0.9, 0.95]
+  eps: 1.0e-08
+
+# Reproduces the upstream MPTrj schedule (lr_initial 5e-5, cosine anneal,
+# 10% warmup, lr_min_factor 0.01):
+#   start 5e-6  --warmup, 10% of steps-->  5e-5  --cosine-->  5e-7
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.OneCycleLR
+  _partial_: true
+  max_lr: 5.0e-5
+  pct_start: 0.1
+  anneal_strategy: cos
+  div_factor: 10.0
+  final_div_factor: 10.0
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.MSELoss
+  reduction: "mean"
+
+# NLL is what trains the variance head. It must be the force loss during
+# pretraining too, otherwise force_variance_nn stays at its initialisation and
+# MVEOracle has no usable signal when the GOLF stage starts.
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+  reduction: "mean"
+
+# Kept identical to the GOLF-stage trainer so the variance scale the
+# MVEOracle threshold is tuned against carries over unchanged.
+energy_loss_coef: 1.0
+force_loss_coef: 0.01
+batch_size: ${batch_size}
+clip_value: 100.0

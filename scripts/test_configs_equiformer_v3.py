@@ -86,13 +86,74 @@ def main() -> int:
             train_ds = instantiate(cfg.data.train_dataset)
             print(f"PASS  train_dataset: {type(train_ds).__name__}")
 
+            if config_name == "train_baseline_equiformer_v3_mve":
+                # train_baseline builds the scheduler with onecycle_* only; a
+                # resettable scheduler would assert here.
+                sched = cfg.trainer.lr_scheduler._target_
+                assert sched == "torch.optim.lr_scheduler.OneCycleLR", sched
+                assert cfg.remap is not None
+                # NLL is what trains the variance head.
+                assert (
+                    cfg.trainer.force_loss.loss._target_
+                    == "GOLF.models.losses.NLLLossMVE"
+                )
+                print("PASS  OneCycleLR scheduler + NLLLossMVE force loss")
+
+                # Reproduce GOLFTrainer's optimizer/scheduler construction
+                # without DDP (which needs CUDA and a process group), so the
+                # actual config values are exercised.
+                import torch
+
+                optimizer = instantiate(cfg.trainer.optimizer)(model.parameters())
+                sched_partial = instantiate(cfg.trainer.lr_scheduler)
+                assert sched_partial.func is torch.optim.lr_scheduler.OneCycleLR
+                steps_per_epoch, epochs = 100, cfg.max_epochs_num
+                scheduler = sched_partial(
+                    optimizer, steps_per_epoch=steps_per_epoch, epochs=epochs
+                )
+                start_lr = optimizer.param_groups[0]["lr"]
+                seen = [start_lr]
+                for _ in range(steps_per_epoch * epochs - 1):
+                    optimizer.step()
+                    scheduler.step()
+                    seen.append(optimizer.param_groups[0]["lr"])
+                peak, end = max(seen), seen[-1]
+                assert abs(peak - 5.0e-5) / 5.0e-5 < 0.02, f"peak lr {peak:.2e}"
+                assert start_lr < peak and end < peak, (start_lr, peak, end)
+                print(
+                    f"PASS  OneCycle LR path: {start_lr:.2e} -> {peak:.2e} -> {end:.2e} "
+                    f"over {steps_per_epoch * epochs} steps"
+                )
+
+            refs = instantiate(
+                {
+                    "_target_": "GOLF.data.load_element_references",
+                    "path": None,
+                    "scale": 1.0,
+                }
+            )
+            assert refs.shape == (119,), tuple(refs.shape)
+            print(f"PASS  element references load: {refs.shape[0]} coefficients")
+
             if config_name == "train_GOLF_equiformer_v3_mve":
                 assert (
                     cfg.genuine_oracle._target_ == "GOLF.env.DFTOracle"
                 ), cfg.genuine_oracle._target_
-                assert cfg.genuine_oracle.atomrefs is None, (
-                    "molecular atomrefs must not be applied to VASP PBE energies"
+                # The oracle must reference VASP energies with the same
+                # coefficients the dataset/env use, scaled to Hartree because
+                # vasp_worker already converts.
+                assert (
+                    cfg.genuine_oracle.atomrefs._target_
+                    == "GOLF.data.load_element_references"
+                ), cfg.genuine_oracle.atomrefs
+                oracle_refs = instantiate(cfg.genuine_oracle.atomrefs)
+                dataset_refs = instantiate(
+                    {"_target_": "GOLF.data.load_element_references", "scale": 1.0}
                 )
+                # Relative tolerance: the coefficients are stored as float32.
+                ratio = (oracle_refs[6] / dataset_refs[6]).item()
+                assert abs(ratio - cfg.ev_to_hartree) / cfg.ev_to_hartree < 1e-6, ratio
+                print("PASS  VASP oracle references == dataset references (Hartree)")
                 assert cfg.genuine_oracle.wait_data_timeout > 3600
                 assert (
                     cfg.surrogate_oracle._target_

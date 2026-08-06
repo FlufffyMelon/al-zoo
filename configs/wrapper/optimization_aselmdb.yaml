@@ -13,6 +13,7 @@ env:
     rank: ${to_int:${oc.env:RANK}}
     world_size: ${to_int:${oc.env:WORLD_SIZE}}
     seed: ${seed}
+    element_references: ${element_references}
 
 eval_env:
     _target_: GOLF.env.AseLmdbOptimizationWrapper
@@ -29,3 +30,4 @@ eval_env:
     rank: ${to_int:${oc.env:RANK}}
     world_size: ${to_int:${oc.env:WORLD_SIZE}}
     seed: ${seed}
+    element_references: ${element_references}
