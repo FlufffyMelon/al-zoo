@@ -1,0 +1,47 @@
+train_dataset:
+  _target_: GOLF.data.GOLFDataset
+  env:
+    _target_: GOLF.env.AseLmdbEnv
+    db_path: ${db_path}
+    n_parallel: ${batch_size}
+    timelimit: 100
+    energy_scale: ${ev_to_hartree}
+    force_scale: ${ev_to_hartree}
+    shuffle: false
+    rank: 0
+    world_size: 1
+  replay_buffer:
+    _target_: GOLF.data.ReplayBuffer
+    max_total_conformations: ${max_total_conformations}
+    filter_forces_by_norm: true
+    rank: ${to_int:${oc.env:RANK}}
+  batch_size: ${batch_size}
+  rank: ${to_int:${oc.env:RANK}}
+  world_size: ${to_int:${oc.env:WORLD_SIZE}}
+  subtract_atomization_energy: false
+  number_of_base_dataset_samples: 10000
+  replay_buffer_sample_pct: 0.5
+  shuffle: true
+  seed: ${seed}
+
+train_dataloader:
+  _target_: torch.utils.data.DataLoader
+  batch_size: null
+
+eval_dataset:
+  _target_: GOLF.data.AseLmdbDataset
+  db_path: ${eval_db_path}
+  energy_scale: ${ev_to_hartree}
+  force_scale: ${ev_to_hartree}
+  transform: null
+
+eval_distributed_sampler:
+  _target_: torch.utils.data.distributed.DistributedSampler
+  num_replicas: ${to_int:${oc.env:WORLD_SIZE}}
+  rank: ${to_int:${oc.env:RANK}}
+  shuffle: false
+
+eval_dataloader:
+  _target_: torch_geometric.loader.DataLoader
+  batch_size: ${eval_batch_size}
+  num_workers: 4

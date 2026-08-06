@@ -38,6 +38,9 @@ scripts/training/logs/
 
 # Ignore saved torch tensors
 *.pt
+# ...except the Wigner-D matrices vendored with EquiformerV3: the model fails to
+# import without them.
+!GOLF/models/equiformer_v3/Jd.pt
 
 # Autoresearch
 autoresearch/experiments

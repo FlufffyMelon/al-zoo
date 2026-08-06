@@ -4,3 +4,7 @@ gymnasium==1.0.0
 orjson==3.10.15
 tabulate==0.9.0
 clearml==1.16.5
+# EquiformerV3 (GOLF/models/equiformer_v3) + the .aselmdb dataset reader.
+# Only needed for the materials pipeline; GOLF.models imports it lazily.
+fairchem-core
+e3nn

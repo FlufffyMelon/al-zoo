@@ -17,6 +17,7 @@
 #   ./deploy_workers.sh --logs [HOST]         # tail worker logs
 #   ./deploy_workers.sh -n 12 -t 8            # 12 workers × 8 threads
 #   ./deploy_workers.sh -u jovyan ...         # override SSH user
+#   ./deploy_workers.sh -w vasp_worker.py     # run VASP instead of psi4
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,6 +44,13 @@ DFT_TIMEOUT="${DFT_TIMEOUT:-1200}"
 PSI4_MEMORY="${PSI4_MEMORY:-8 GB}"
 CONDA_ENV="${CONDA_ENV:-golf_dft_env}"
 
+# Which oracle the workers run: worker.py (psi4, molecular) or vasp_worker.py
+# (VASP, periodic). VASP_* are only consumed by vasp_worker.py.
+WORKER_SCRIPT="${WORKER_SCRIPT:-worker.py}"
+VASP_BIN="${VASP_BIN:-/tmp/vasp.6.4.0/bin/vasp_std}"
+VASP_MPI_LAUNCHER="${VASP_MPI_LAUNCHER:-mpiexec}"
+VASP_PP_PATH="${VASP_PP_PATH:-/home/workspace/potpaw_PBE/}"
+
 ACTION="deploy"
 HOSTS=()
 while [[ $# -gt 0 ]]; do
@@ -55,6 +63,7 @@ while [[ $# -gt 0 ]]; do
         -i|--inventory) INVENTORY="$2";   shift 2 ;;
         -n|--num)       NUM_WORKERS="$2"; shift 2 ;;
         -t|--threads)   THREADS_PER_WORKER="$2"; shift 2 ;;
+        -w|--worker)    WORKER_SCRIPT="$2"; shift 2 ;;
         -h|--help)      sed -n '2,19p' "$0"; exit 0 ;;
         -*)             echo "Unknown option: $1" >&2; exit 1 ;;
         *)              HOSTS+=("$1");    shift ;;
@@ -84,7 +93,7 @@ fi
 
 # ── Source files to copy ─────────────────────────────────────────────────
 SRC_DIR="$REPO_ROOT/distributed_dft"
-WORKER_FILES=(dft_client.py worker.py utils.py __init__.py)
+WORKER_FILES=(dft_client.py "$WORKER_SCRIPT" utils.py __init__.py)
 ENV_FILE="$HERE/worker_env.yml"
 
 for f in "${WORKER_FILES[@]}"; do
@@ -294,6 +303,11 @@ mkdir -p "\$PSI4_SCRATCH_DIR"
 export PSI4_MEMORY="${PSI4_MEMORY}"
 export PYTHONPATH="\$DEPLOY_DIR"
 
+# Consumed by vasp_worker.py; harmless for the psi4 worker.
+export VASP_BIN="${VASP_BIN}"
+export VASP_MPI_LAUNCHER="${VASP_MPI_LAUNCHER}"
+export VASP_PP_PATH="${VASP_PP_PATH}"
+
 # Cap thread pools for the client process and any child it spawns, so BLAS/OpenMP
 # honour the per-worker budget from import time (prevents CPU oversubscription).
 export OMP_NUM_THREADS="\$THREADS"
@@ -310,7 +324,7 @@ exec python "\$DEPLOY_DIR/distributed_dft/dft_client.py" \\
     --client-id "\$WORKER_ID" \\
     --client-dir "\$DEPLOY_DIR/scratch" \\
     --log-dir "\$DEPLOY_DIR/logs" \\
-    --dft-script "\$DEPLOY_DIR/distributed_dft/worker.py"
+    --dft-script "\$DEPLOY_DIR/distributed_dft/${WORKER_SCRIPT}"
 RUNNER
 
     echo "[$host] Starting supervisord..."

@@ -1,0 +1,45 @@
+job_type: train_baseline
+
+# Supervised pretraining on MPTrj to produce the `load_baseline` checkpoint that
+# train_GOLF_equiformer_v3_mve.yaml starts from.
+
+# Global parameters
+max_epochs_num: 10
+batch_size: 8
+eval_batch_size: 8
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: GOLF-materials-equiformer-v3
+exp_name: baseline_equiformer_v3_mve_mptrj
+
+# Dataloader paths
+db_path: ${hydra:runtime.cwd}/../../data/aselmdb_uncorrected_total_energy
+eval_db_path: ${hydra:runtime.cwd}/../../data/aselmdb_uncorrected_total_energy
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# See train_GOLF_equiformer_v3_mve.yaml for why.
+ev_to_hartree: 0.03674932217565499
+
+# Checkpoint parameters
+load_baseline: null
+load_trainer: null
+full_checkpoint_freq: 1
+light_checkpoint_freq: 1
+
+defaults:
+  - _self_
+  - data: baseline_dataloader_aselmdb.yaml
+  - trainer: equiformer_v3_mve_trainer.yaml
+  - model: equiformer_v3_mve.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

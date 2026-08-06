@@ -16,7 +16,22 @@ from GOLF.uncertainty.uncertainty_metrics import (
     compute_uncertainty_feature,
     resolve_uncertainty_feature_name,
 )
-from GOLF.utils.openff_utils import get_openff_energy_and_forces
+
+
+def _load_openff():
+    """Resolve the OpenFF helpers on first use.
+
+    ``openff_utils`` imports openmm and the openff toolkit at module scope. Those
+    are conda-only packages that the MVE / deep-evidential pipelines never touch,
+    so importing them here would make every run depend on them.
+    """
+    from GOLF.utils.openff_utils import (
+        UnsupportedElementError,
+        get_openff_energy_and_forces,
+    )
+
+    return get_openff_energy_and_forces, UnsupportedElementError
+
 
 class BasicOracle:
     def __init__(self, model):
@@ -336,6 +351,9 @@ class OpenFFOracle(BasicOracle):
             indices = np.arange(len(molecules))
         energies = np.zeros(len(indices), dtype=float)
         forces = [None] * len(indices)
+        # UnsupportedElementError is caught below; it was previously never
+        # imported, so an unsupported element raised NameError instead.
+        get_openff_energy_and_forces, UnsupportedElementError = _load_openff()
         for out_i, idx in enumerate(indices):
             smiles = smiles_list[idx]
             positions = molecules[idx].pos.double().numpy()

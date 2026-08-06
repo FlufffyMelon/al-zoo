@@ -193,6 +193,10 @@ class GOLFDataset(IterableDataset):
         return int(self._base_sample_count * self.replay_buffer_sample_pct)
 
     def _load_atomrefs(self) -> Optional[Tensor]:
+        # Only the raw-LMDB envs store an "atomrefs" key; the aselmdb-backed env
+        # has no txn at all.
+        if getattr(self.env, "txn", None) is None:
+            return None
         atomrefs_data = self.env.txn.get("atomrefs".encode("ascii"))
         if not atomrefs_data:
             return None

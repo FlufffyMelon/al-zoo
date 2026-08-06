@@ -1,0 +1,16 @@
+_target_: GOLF.env.DFTOracle
+
+redis_conn:
+    _target_: redis.Redis
+    host: ${redis_host}
+    port: ${redis_port}
+
+# No atomization-energy subtraction. The list used by dft_oracle.yaml holds
+# isolated-atom energies for psi4 wb97x-d/def2-svp and is meaningless for VASP
+# PBE; the MPTrj aselmdb already stores uncorrected total energies.
+atomrefs: null
+
+verbose: false
+# Plane-wave SCF on a periodic cell is far slower than the molecular psi4
+# baseline (3600s).
+wait_data_timeout: 14400

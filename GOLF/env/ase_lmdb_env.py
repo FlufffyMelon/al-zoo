@@ -1,0 +1,77 @@
+"""Environment backed by a fairchem ``.aselmdb`` database (materials data).
+
+``BasicEnv`` reads a raw LMDB whose values are zlib-compressed orjson blobs keyed
+by ``"{idx}"`` — the format the molecular GOLF datasets use. Materials datasets
+such as MPTrj ship as a directory of ``.aselmdb`` files in fairchem's
+``AseDBDataset`` format, which is an ASE database and completely different on
+disk. Rather than convert the dataset offline, this module swaps out the three
+storage-facing methods (``_open_db``, ``get_db_length``, ``get_molecule``) and
+leaves the rest of the env machinery untouched.
+
+``get_molecule`` returns the same dict shape ``reset_single_env`` already expects,
+plus ``cell`` and ``pbc``.
+
+Units: MPTrj energies/forces are VASP eV and eV/A. GOLF works in Hartree
+throughout, so set ``energy_scale``/``force_scale`` to ``EV_TO_HARTREE`` in the
+config rather than converting here.
+"""
+
+from typing import Optional
+
+import numpy as np
+
+from .basic_env import BasicEnv
+from .optimization_wrapper import OptimizationWrapper
+
+
+class AseLmdbMixin:
+    """Storage backend for fairchem ``AseDBDataset`` sources."""
+
+    def _open_db(self) -> None:
+        # Imported lazily: only materials runs need fairchem installed.
+        from fairchem.core.datasets import AseDBDataset
+
+        self.dataset = AseDBDataset({"src": self.db_path})
+        # BasicEnv.close()/__del__ paths poke at these; keep them defined.
+        self.env = None
+        self.txn = None
+
+    def get_db_length(self) -> int:
+        return len(self.dataset)
+
+    def get_molecule(self, idx: int) -> Optional[dict]:
+        """Return one structure in the dict shape ``reset_single_env`` expects.
+
+        ``BasicEnv.initial_conformations_ids`` is 1-based (``arange(1, len + 1)``)
+        while ``AseDBDataset`` is 0-based, hence the shift.
+        """
+        dataset_idx = int(idx) - 1
+        if dataset_idx < 0 or dataset_idx >= len(self.dataset):
+            return None
+
+        atoms = self.dataset.get_atoms(dataset_idx)
+
+        try:
+            energy = float(atoms.get_potential_energy())
+            forces = np.asarray(atoms.get_forces(), dtype=float)
+        except (RuntimeError, AttributeError) as err:
+            raise ValueError(
+                f"Structure {idx} in {self.db_path} has no energy/forces attached. "
+                "The aselmdb must store labels for GOLF to train against."
+            ) from err
+
+        return {
+            "numbers": atoms.get_atomic_numbers().tolist(),
+            "positions": atoms.get_positions().tolist(),
+            "cell": np.asarray(atoms.get_cell()).tolist(),
+            "pbc": np.asarray(atoms.get_pbc()).tolist(),
+            "data": {"energy": energy, "forces": forces.tolist()},
+        }
+
+
+class AseLmdbEnv(AseLmdbMixin, BasicEnv):
+    pass
+
+
+class AseLmdbOptimizationWrapper(AseLmdbMixin, OptimizationWrapper):
+    pass

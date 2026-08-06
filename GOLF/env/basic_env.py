@@ -35,16 +35,7 @@ class BasicEnv:
             shuffle (bool, optional): Whether to shuffle the initial conformations. Defaults to False.
         """
         self.db_path = db_path
-        self.env = lmdb.open(
-            db_path,
-            map_size=1 << 40,  # 1 TB
-            subdir=False,
-            meminit=False,
-            map_async=True,
-            readonly=True,
-            lock=False,
-        )
-        self.txn = self.env.begin(write=False)
+        self._open_db()
         self.n_parallel = n_parallel
         self.TL = timelimit
         self.energy_scale = energy_scale
@@ -72,6 +63,19 @@ class BasicEnv:
         self.conformation_ids: List[Optional[int]] = [None] * self.n_parallel
         self.total_num_bad_pairs_before: int = 0
         self.total_num_bad_pairs_after: int = 0
+
+    def _open_db(self) -> None:
+        """Open the backing store. Subclasses override to use another format."""
+        self.env = lmdb.open(
+            self.db_path,
+            map_size=1 << 40,  # 1 TB
+            subdir=False,
+            meminit=False,
+            map_async=True,
+            readonly=True,
+            lock=False,
+        )
+        self.txn = self.env.begin(write=False)
 
     def step(
         self, selected_action: dict
@@ -195,9 +199,25 @@ class BasicEnv:
             z=torch.tensor(decoded_data["numbers"], dtype=torch.long),
             pos=torch.tensor(decoded_data["positions"], dtype=torch.float),
         )
+        # fairchem-style models need `natoms`. It has to be a [1] tensor set here
+        # rather than derived after batching: with use_pbc_single the backbone
+        # indexes the Batch back into per-graph Data, and attributes added to a
+        # Batch after collation are not sliceable and get dropped.
+        obs_data.natoms = torch.tensor([obs_data.pos.shape[0]], dtype=torch.long)
 
-        if "cell" in decoded_data:
-            obs_data.cell = torch.tensor(decoded_data["cell"], dtype=torch.float)
+        # Store the cell with a leading singleton dim so that PyG's per-graph
+        # concatenation yields [batch_size, 3, 3] rather than [3 * batch_size, 3],
+        # which is what fairchem-style models and radius_graph_pbc expect.
+        if decoded_data.get("cell") is not None:
+            cell = torch.tensor(decoded_data["cell"], dtype=torch.float)
+            # Guard on numel so a dataset storing something other than a 3x3
+            # lattice keeps its previous representation instead of raising.
+            obs_data.cell = cell.view(1, 3, 3) if cell.numel() == 9 else cell
+
+        if decoded_data.get("pbc") is not None:
+            obs_data.pbc = torch.tensor(decoded_data["pbc"], dtype=torch.bool).view(
+                1, 3
+            )
 
         # Process energy.
         energy = decoded_data["data"].get("energy") or decoded_data["data"].get(
@@ -233,7 +253,8 @@ class BasicEnv:
             obs_data.charges = torch.tensor(charges, dtype=torch.float)
         atom_data["obs"] = obs_data
         atom_data["conformation_id"] = int(conformation_id)
-        atom_data["smiles"] = decoded_data["smiles"]
+        # Materials datasets have no SMILES; only the molecular LMDBs carry it.
+        atom_data["smiles"] = decoded_data.get("smiles")
 
         # Process optimal energy
         optimal_energy = decoded_data["data"].get("optimal_energy")

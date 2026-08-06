@@ -1,0 +1,68 @@
+_target_: GOLF.models.EquiformerV3MVE
+
+# Hyperparameters follow the upstream MPTrj gradient config
+# (equiformer_v3/experimental/configs/omat24/mptrj/experiments/gradient/...yml).
+
+use_pbc: true
+use_pbc_single: true  # MPTrj: process batch PBC graphs one at a time
+otf_graph: true
+
+regress_forces: true
+# GOLF has no stress loss and the L-BFGS wrapper optimizes positions only.
+regress_stress: false
+# Gradient forces (-dE/dx): conservative, so the L-BFGS line search and energy
+# monotonicity behave. Set true for the faster non-conservative direct head.
+direct_prediction: false
+
+max_neighbors: 300
+max_radius: 6.0
+num_radial_basis: 10
+max_num_elements: 128
+
+num_layers: 7
+num_channels: 128
+attn_hidden_channels: 32
+num_heads: 8
+attn_alpha_channels: 64
+attn_value_channels: 16
+ffn_hidden_channels: 512
+norm_type: merge_layer_norm
+
+lmax: 4
+mmax: 2
+attn_grid_resolution_list: [14, 8]
+ffn_grid_resolution_list: [14, 14]
+
+edge_channels: 128
+use_atom_edge_embedding: true
+use_envelope: true
+
+attn_activation: sep-merge_gates2_swiglu_mem
+use_attn_renorm: true
+use_add_merge: false
+use_rad_l_parametrization: true
+softcap: null
+ffn_activation: sep-merge_gates2_swiglu
+use_grid_mlp: true
+
+use_gate_force_head: true
+
+alpha_drop: 0.0
+attn_mask_rate: 0.0
+attn_weights_drop: 0.0
+value_drop: 0.0
+drop_path_rate: 0.0
+proj_drop: 0.0
+ffn_drop: 0.0
+
+gradient_checkpointing_block_list: [0, 0, 0, 0, 0, 0, 0]
+enforce_max_neighbors_strictly: true
+
+# 1 removes the division after sum aggregation over nodes, matching the MPTrj
+# config. The class default (77.8) is an IS2RE-100K statistic and would rescale
+# every energy prediction.
+avg_num_nodes: 1
+
+# MVE heads
+return_energy_variance: false
+return_force_variance: true
