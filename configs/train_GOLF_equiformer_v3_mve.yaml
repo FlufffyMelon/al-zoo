@@ -16,6 +16,12 @@ forces_norm_limit: 10.0
 # 8 x 4 x 8 = 256. Set to 1 to disable.
 grad_accumulation_steps: 8
 
+# Mixed precision for the forward/loss. Only valid together with
+# model.direct_prediction=true (override it on the command line, or edit
+# configs/model/equiformer_v3_mve.yaml); the trainer refuses the gradient-force
+# combination instead of silently producing bad gradients.
+use_amp: false
+
 # Evaluation parameters
 num_eval_episodes: 50
 eval_batch_size: 8

@@ -21,6 +21,50 @@ from GOLF.utils import load_checkpoint_with_remapping
 from GOLF.utils.schedulers import is_resettable_scheduler, is_resettable_scheduler_class
 
 
+def _find_direct_prediction(module) -> Optional[bool]:
+    """Locate ``direct_prediction`` on the potential inside the actor wrappers."""
+    seen, stack = set(), [module]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if hasattr(current, "direct_prediction"):
+            return bool(current.direct_prediction)
+        for attr in ("module", "nnp"):
+            child = getattr(current, attr, None)
+            if isinstance(child, nn.Module):
+                stack.append(child)
+    return None
+
+
+def _require_direct_forces(nnp: nn.Module, amp_dtype: str) -> None:
+    """Refuse AMP for models whose forces come from autograd.
+
+    With ``direct_prediction=False`` the forces are ``-dE/dx``, so training needs
+    a double backward through the whole network. Under fp16 that second-order
+    graph loses the small force-gradient magnitudes to underflow, and the
+    GradScaler cannot compensate because it only scales the outer loss. Direct
+    force heads are a single forward and are safe.
+    """
+    direct = _find_direct_prediction(nnp)
+    if direct is True:
+        return
+    reason = (
+        "the model predicts forces via autograd (direct_prediction=False)"
+        if direct is False
+        else (
+            f"could not find `direct_prediction` on {type(nnp).__name__}; AMP is "
+            "only validated for models that expose it and set it to True"
+        )
+    )
+    raise ValueError(
+        f"use_amp={amp_dtype!r} is not supported here: {reason}. Set "
+        "model.direct_prediction=true to use mixed precision, or turn off "
+        "trainer.use_amp."
+    )
+
+
 class GOLFTrainer:
     """
     A trainer class for Distributed Data Parallel (DDP) training of
@@ -42,6 +86,8 @@ class GOLFTrainer:
         onecycle_epochs: Optional[int] = None,
         resettable_steps_per_cycle: Optional[int] = None,
         grad_accumulation_steps: int = 1,
+        use_amp: bool = False,
+        amp_dtype: str = "float16",
     ) -> None:
         """
         Args:
@@ -62,6 +108,11 @@ class GOLFTrainer:
                 batch size becomes
                 ``batch_size * world_size * grad_accumulation_steps``.
                 1 (the default) reproduces the previous behaviour exactly.
+            use_amp (bool): Run the forward and loss in mixed precision with a
+                GradScaler. Only supported for models that predict forces
+                directly (``direct_prediction=True``); see _require_direct_forces.
+            amp_dtype (str): "float16" (needs the scaler) or "bfloat16" (wider
+                range, no scaling needed, but slower on pre-Ampere hardware).
         """
         self.local_rank = int(os.environ["LOCAL_RANK"])
         self.world_size = dist.get_world_size()
@@ -85,6 +136,18 @@ class GOLFTrainer:
         # Counts batches seen since the last optimizer step.
         self._accumulated_batches = 0
         self._last_grad_norm = 0.0
+
+        self.use_amp = bool(use_amp)
+        self.amp_dtype = getattr(torch, amp_dtype)
+        if self.use_amp:
+            _require_direct_forces(nnp, amp_dtype)
+        # float16 needs loss scaling; bfloat16 has the range not to. The scaler
+        # is a transparent passthrough when disabled, so the update path stays
+        # single regardless.
+        self.scaler = torch.amp.GradScaler(
+            "cuda", enabled=self.use_amp and self.amp_dtype is torch.float16
+        )
+        self._skipped_steps = 0
 
         # Construct scheduler based on type.
         # Callers hand over batch counts; per-batch schedulers advance once per
@@ -196,23 +259,38 @@ class GOLFTrainer:
             metrics, output, total_loss = self._forward_backward(batch)
 
         if is_boundary:
+            # Undo the AMP loss scaling before clipping, so clip_value stays in
+            # real gradient units. No-op when AMP is off.
+            self.scaler.unscale_(self.optimizer)
+
             # Clip gradients
             grad_norm = nn.utils.clip_grad_norm_(
                 self.nnp.parameters(), self.clip_value
             )
             self._last_grad_norm = float(grad_norm)
 
-            # Update
-            self.optimizer.step()
+            # Update. Under AMP the scaler skips the step when the gradients
+            # contain inf/nan and lowers the scale instead; a drop in scale is
+            # how that is detected.
+            scale_before = self.scaler.get_scale()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            step_skipped = self.scaler.get_scale() < scale_before
+            if step_skipped:
+                self._skipped_steps += 1
+
             self.optimizer.zero_grad(set_to_none=True)
             self._accumulated_batches = 0
 
-            # Per-batch scheduler step (once per optimizer step, not per batch)
-            if self._is_per_batch_scheduler():
+            # Per-batch scheduler step (once per optimizer step, not per batch).
+            # Skipped steps did not move the weights, so the schedule should not
+            # advance either.
+            if self._is_per_batch_scheduler() and not step_skipped:
                 self.lr_scheduler.step()
 
             # Increase iteration count
-            self.total_it += 1
+            if not step_skipped:
+                self.total_it += 1
         else:
             grad_norm = torch.tensor(
                 self._last_grad_norm, device=self.local_rank, dtype=torch.float
@@ -224,43 +302,51 @@ class GOLFTrainer:
         """Forward pass and backward for a single (micro-)batch."""
         metrics = {}
 
-        # Forward pass
-        output = self.nnp(batch, train=True)
-        predicted_energy = output["energy"]
-        predicted_forces = output["forces"]
+        # Mixed precision covers the forward and the loss only; the backward
+        # runs outside autocast, as autocast requires.
+        with torch.autocast(
+            device_type="cuda", dtype=self.amp_dtype, enabled=self.use_amp
+        ):
+            # Forward pass
+            output = self.nnp(batch, train=True)
+            predicted_energy = output["energy"]
+            predicted_forces = output["forces"]
 
-        # Create additional_outputs dict to the loss functions
-        additional_energy_outputs = {
-            k: v for k, v in output.items() if k in ["energy_variance"]
-        }
-        # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
-        additional_force_outputs = {
-            k: v for k, v in output.items() if k in ["forces_variance", "nu", "alpha", "beta"]
-        }
+            # Create additional_outputs dict to the loss functions
+            additional_energy_outputs = {
+                k: v for k, v in output.items() if k in ["energy_variance"]
+            }
+            # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
+            additional_force_outputs = {
+                k: v
+                for k, v in output.items()
+                if k in ["forces_variance", "nu", "alpha", "beta"]
+            }
 
-        # Compute losses
-        # energy_loss_value = self.energy_loss(predicted_energy, batch.energy, batch.batch, **additional_energy_outputs)
-        energy_loss_value = self.energy_loss(
-            predicted_energy, batch.energy, batch.batch, **additional_energy_outputs
-        )
-        force_loss_value = self.force_loss(
-            predicted_forces, batch.forces, batch.batch, **additional_force_outputs
-        )
+            # Compute losses
+            energy_loss_value = self.energy_loss(
+                predicted_energy, batch.energy, batch.batch, **additional_energy_outputs
+            )
+            force_loss_value = self.force_loss(
+                predicted_forces, batch.forces, batch.batch, **additional_force_outputs
+            )
 
-        total_loss = (
-            self.force_loss_coef * force_loss_value
-            + self.energy_loss_coef * energy_loss_value
-        )
+            total_loss = (
+                self.force_loss_coef * force_loss_value
+                + self.energy_loss_coef * energy_loss_value
+            )
 
         # Backprop. Scale so the accumulated gradient equals the mean over the
         # whole effective batch rather than its sum. zero_grad happens after the
         # optimizer step, not here, so gradients survive across the group.
-        (total_loss / self.grad_accumulation_steps).backward()
+        # scaler is a no-op passthrough when AMP is disabled.
+        self.scaler.scale(total_loss / self.grad_accumulation_steps).backward()
 
-        # Handed to _reduce_and_log, which all-reduces and pops them.
-        metrics["_energy_loss"] = energy_loss_value
-        metrics["_force_loss"] = force_loss_value
-        return metrics, output, total_loss
+        # Handed to _reduce_and_log, which all-reduces and pops them. Upcast so
+        # logging and the cross-rank reduction are not done in fp16.
+        metrics["_energy_loss"] = energy_loss_value.float()
+        metrics["_force_loss"] = force_loss_value.float()
+        return metrics, output, total_loss.float()
 
     def _reduce_and_log(
         self,
@@ -322,6 +408,11 @@ class GOLFTrainer:
         metrics["train/force_loss_MAE"] = force_mae_value.item() / self.world_size
         metrics["grad_norm"] = grad_norm.item() / self.world_size
         metrics["lr"] = self.optimizer.param_groups[0]["lr"]
+        if self.scaler.is_enabled():
+            # A scale that keeps collapsing, or a climbing skip count, means the
+            # run is overflowing in fp16 rather than training.
+            metrics["amp/grad_scale"] = self.scaler.get_scale()
+            metrics["amp/skipped_steps"] = self._skipped_steps
 
         # Log the mean of the predicted variance if it exists
         if "energy_variance" in output.keys():
@@ -570,6 +661,10 @@ class GOLFTrainer:
         self.light_save(filename)
         torch.save(self.optimizer.state_dict(), f"{filename}_optimizer")
         torch.save(self.lr_scheduler.state_dict(), f"{filename}_lr_scheduler")
+        if self.scaler.is_enabled():
+            # Resuming with a reset scale forces the scaler to re-discover it,
+            # which throws away a few steps to overflow.
+            torch.save(self.scaler.state_dict(), f"{filename}_grad_scaler")
 
     def light_save(self, filename: str) -> None:
         torch.save(self.nnp.module.state_dict(), f"{filename}_nnp")
@@ -583,6 +678,12 @@ class GOLFTrainer:
                 f"{filename}_lr_scheduler", map_location=f"cuda:{self.local_rank}"
             )
         )
+        # Written only by AMP runs; absent for checkpoints saved without it.
+        scaler_path = f"{filename}_grad_scaler"
+        if self.scaler.is_enabled() and os.path.exists(scaler_path):
+            self.scaler.load_state_dict(
+                torch.load(scaler_path, map_location=f"cuda:{self.local_rank}")
+            )
         # Capturable gradient requirement for certain GPUs and HPC setups
         self.optimizer.param_groups[0]["capturable"] = True
 

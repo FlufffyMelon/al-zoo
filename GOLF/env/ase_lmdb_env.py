@@ -17,6 +17,7 @@ Units: eV and eV/A, unconverted. MPTrj labels are native VASP eV and
 psi4 worker are Hartree end to end; the two never mix within one run.)
 """
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -38,16 +39,46 @@ class AseLmdbMixin:
         super().__init__(*args, **kwargs)
 
     def _open_db(self) -> None:
-        # Imported lazily: only materials runs need fairchem installed.
-        from fairchem.core.datasets import AseDBDataset
-
-        self.dataset = AseDBDataset({"src": self.db_path})
+        self._dataset = None
+        self._dataset_pid = None
         # BasicEnv.close()/__del__ paths poke at these; keep them defined.
         self.env = None
         self.txn = None
+        probe = self._open()
+        self._length = len(probe)
+        self._release(probe)
+
+    def _open(self):
+        # Imported lazily: only materials runs need fairchem installed.
+        from fairchem.core.datasets import AseDBDataset
+
+        return AseDBDataset({"src": self.db_path})
+
+    @staticmethod
+    def _release(dataset) -> None:
+        for db in getattr(dataset, "dbs", []):
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+
+    @property
+    def dataset(self):
+        """Opened once per process; see AseLmdbDataset.dataset for why."""
+        pid = os.getpid()
+        if self._dataset is None or self._dataset_pid != pid:
+            self._dataset = self._open()
+            self._dataset_pid = pid
+        return self._dataset
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["_dataset"] = None
+        state["_dataset_pid"] = None
+        return state
 
     def get_db_length(self) -> int:
-        return len(self.dataset)
+        return self._length
 
     def get_molecule(self, idx: int) -> Optional[dict]:
         """Return one structure in the dict shape ``reset_single_env`` expects.

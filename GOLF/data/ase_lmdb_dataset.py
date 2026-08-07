@@ -9,6 +9,7 @@ Emits the same fields as the molecular path (``z``, ``pos``, ``id``, ``energy``,
 batching yields [batch_size, 3, 3].
 """
 
+import os
 from typing import Callable, Optional
 
 import numpy as np
@@ -28,19 +29,60 @@ class AseLmdbDataset(Dataset):
         transform: Optional[Callable] = None,
         element_references=None,
     ) -> None:
-        from fairchem.core.datasets import AseDBDataset
-
         self.db_path = db_path
         self.energy_scale = energy_scale
         self.force_scale = force_scale
         self.transform = transform
-        self.dataset = AseDBDataset({"src": db_path})
         # References are in eV like the raw labels, so they are subtracted
         # before energy_scale is applied (hence scale=1.0 here).
         self.element_references = resolve_element_references(element_references)
 
+        self._dataset = None
+        self._dataset_pid = None
+        # Samplers ask for the length before any worker exists, so read it now
+        # and immediately drop the handles again.
+        probe = self._open()
+        self._length = len(probe)
+        self._release(probe)
+
+    def _open(self):
+        from fairchem.core.datasets import AseDBDataset
+
+        return AseDBDataset({"src": self.db_path})
+
+    @staticmethod
+    def _release(dataset) -> None:
+        for db in getattr(dataset, "dbs", []):
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 - best effort; handles may be shared
+                pass
+
+    @property
+    def dataset(self):
+        """The AseDBDataset, opened once per process.
+
+        An open LMDB Environment must not be carried across a fork: the child
+        inherits the parent's mmap and lock-table slot and segfaults once both
+        sides read. DataLoader workers fork by default, so the handles are
+        created lazily and re-created whenever the pid changes. This also keeps
+        the object picklable, which spawn/forkserver workers require.
+        """
+        pid = os.getpid()
+        if self._dataset is None or self._dataset_pid != pid:
+            self._dataset = self._open()
+            self._dataset_pid = pid
+        return self._dataset
+
+    def __getstate__(self) -> dict:
+        # Never ship live handles to another process.
+        state = self.__dict__.copy()
+        state["_dataset"] = None
+        state["_dataset_pid"] = None
+        return state
+
     def __len__(self) -> int:
-        return len(self.dataset)
+        return self._length
 
     def __getitem__(self, idx: int) -> Data:
         atoms = self.dataset.get_atoms(int(idx))

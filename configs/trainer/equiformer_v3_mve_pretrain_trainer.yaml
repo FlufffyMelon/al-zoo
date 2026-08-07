@@ -54,3 +54,11 @@ clip_value: 100.0
 # Effective batch = batch_size * num_gpus * grad_accumulation_steps.
 # Upstream MPTrj trains at 8 x 8 GPUs x 4 = 256; on 4 GPUs, 8 x 4 x 8 matches.
 grad_accumulation_steps: ${grad_accumulation_steps}
+
+# Mixed precision. Requires model.direct_prediction=true: with gradient forces
+# the training step needs a double backward, whose second-order graph underflows
+# in fp16 (the GradScaler only scales the outer loss). GOLFTrainer raises rather
+# than let that combination run silently.
+# float16 uses a GradScaler; bfloat16 needs none but is slower pre-Ampere.
+use_amp: ${use_amp}
+amp_dtype: float16

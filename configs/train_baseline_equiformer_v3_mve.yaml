@@ -13,13 +13,20 @@ job_type: train_baseline
 
 # Global parameters
 max_epochs_num: 10
-batch_size: 8
-eval_batch_size: 8
+batch_size: 2
+eval_batch_size: 2
 
 # Gradient accumulation: effective batch = batch_size * num_gpus * this.
 # Upstream MPTrj uses an effective batch of 256 (8 x 8 GPUs x 4); on 4 GPUs,
 # 8 x 4 x 8 = 256. Set to 1 to disable.
-grad_accumulation_steps: 8
+grad_accumulation_steps: 32
+
+# Mixed precision for the forward/loss. Only valid together with
+# model.direct_prediction=true (override on the command line, or edit
+# configs/model/equiformer_v3_mve.yaml); the trainer refuses the gradient-force
+# combination instead of silently producing bad gradients.
+use_amp: false
+
 # eV/Angstrom (the molecular configs use the same number in Hartree/A, which
 # is ~272 eV/A and effectively no clamp). 10 eV/A is a real but rarely-binding
 # limit for MPTrj-scale forces.
@@ -34,7 +41,7 @@ exp_name: baseline_equiformer_v3_mve_mptrj
 # eval_db_path should point at a held-out split; pointing it at db_path measures
 # training error, not generalisation.
 db_path: ${hydra:runtime.cwd}/../../data/aselmdb_uncorrected_total_energy
-eval_db_path: ${hydra:runtime.cwd}/../../data/aselmdb_uncorrected_total_energy
+eval_db_path: ${hydra:runtime.cwd}/../../data/salex_30k
 log_dir: ${hydra:runtime.cwd}/../../results
 
 # Units: eV and eV/Angstrom throughout. MPTrj labels are native VASP eV

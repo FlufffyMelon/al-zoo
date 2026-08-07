@@ -41,3 +41,11 @@ grad_accumulation_steps: ${grad_accumulation_steps}
 # clip_value is the max_norm passed to clip_grad_norm_. 100 matches upstream's
 # clip_grad_norm; it is a loose clip that rarely binds.
 clip_value: 100.0
+
+# Mixed precision. Requires model.direct_prediction=true: with gradient forces
+# the training step needs a double backward, whose second-order graph underflows
+# in fp16 (the GradScaler only scales the outer loss). GOLFTrainer raises rather
+# than let that combination run silently.
+# float16 uses a GradScaler; bfloat16 needs none but is slower pre-Ampere.
+use_amp: ${use_amp}
+amp_dtype: float16

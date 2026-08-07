@@ -11,6 +11,7 @@ Needs one GPU (GOLFTrainer wraps the model in DDP on a CUDA device):
 """
 
 import copy
+import math
 import os
 import sys
 
@@ -112,7 +113,15 @@ class LinearMVEStub(nn.Module):
         return {"energy": energy, "forces": forces, "forces_variance": variance}
 
 
-def build_trainer(model, grad_accumulation_steps, steps_per_epoch, epochs):
+def build_trainer_amp(model, grad_accumulation_steps, steps_per_epoch, epochs, *, use_amp):
+    return build_trainer(
+        model, grad_accumulation_steps, steps_per_epoch, epochs, use_amp=use_amp
+    )
+
+
+def build_trainer(
+    model, grad_accumulation_steps, steps_per_epoch, epochs, use_amp: bool = False
+):
     """GOLFTrainer with a constant LR, so accumulation is the only variable.
 
     Plain SGD, not AdamW: Adam's first step is lr * g / (|g| + eps), i.e. roughly
@@ -140,6 +149,7 @@ def build_trainer(model, grad_accumulation_steps, steps_per_epoch, epochs):
         onecycle_steps_per_epoch=steps_per_epoch,
         onecycle_epochs=epochs,
         grad_accumulation_steps=grad_accumulation_steps,
+        use_amp=use_amp,
     )
 
 
@@ -323,6 +333,75 @@ def main() -> int:
     )
     assert onecycle.total_steps == 3, onecycle.total_steps
     print("PASS  OneCycleLR horizon built from optimizer steps (10 batches/4 -> 3)")
+
+    # --- AMP (direct-force models only) ----------------------------------
+    # The guard must fire for gradient forces: EquiformerV3MVE is built here
+    # with direct_prediction=False.
+    try:
+        build_trainer_amp(model_a, 1, 1, 1, use_amp=True)
+        raise AssertionError("AMP was accepted for a gradient-force model")
+    except ValueError as err:
+        assert "direct_prediction" in str(err), err
+    print("PASS  AMP refused for direct_prediction=False (double backward)")
+
+    # A direct-force model is accepted, and the scaler is live.
+    torch.manual_seed(0)
+    direct_model = EquiformerV3MVE(**{**MODEL_KWARGS, "direct_prediction": True})
+    t_amp = build_trainer_amp(direct_model, accum, accum, 1, use_amp=True)
+    assert t_amp.scaler.is_enabled(), "GradScaler inactive with fp16 AMP"
+    assert t_amp.use_amp
+    print(f"PASS  AMP accepted for direct forces (initial scale {t_amp.scaler.get_scale():.0f})")
+
+    # It has to actually train: run a full accumulation group and check the
+    # weights moved, the loss is finite, and autocast really engaged.
+    before_amp = params_of(t_amp)
+    saw_half = {}
+
+    def _record_dtype(_m, _inp, out):
+        saw_half["forces"] = out["forces"].dtype
+
+    handle = t_amp.nnp.module.register_forward_hook(_record_dtype)
+    # GradScaler starts at 2^16 and halves on the first overflow, so the opening
+    # optimizer steps are legitimately skipped until the scale settles. Run
+    # several accumulation groups and require that training gets going.
+    metrics = {}
+    max_groups = 12
+    for group in range(max_groups):
+        for mb in micro_batches:
+            metrics = t_amp.update(mb.clone())
+        if max_abs_diff(before_amp, params_of(t_amp)) > 0:
+            break
+    handle.remove()
+
+    assert saw_half.get("forces") == torch.float16, (
+        f"forward ran in {saw_half.get('forces')}, expected float16 under autocast"
+    )
+    moved = max_abs_diff(before_amp, params_of(t_amp))
+    assert moved > 0, (
+        f"no AMP step landed in {max_groups} accumulation groups; scale is "
+        f"{t_amp.scaler.get_scale():.0f} after {t_amp._skipped_steps} skips"
+    )
+    assert math.isfinite(metrics["train/loss"]), metrics["train/loss"]
+    assert "amp/grad_scale" in metrics and "amp/skipped_steps" in metrics
+    # A skipped step must not advance the training counters.
+    assert t_amp.total_it == (group + 1) - t_amp._skipped_steps, (
+        f"total_it={t_amp.total_it}, groups={group + 1}, "
+        f"skipped={t_amp._skipped_steps}"
+    )
+    print(
+        f"PASS  AMP trains under accumulation: max|dparam|={moved:.3e}, "
+        f"loss={metrics['train/loss']:.4f}, {t_amp._skipped_steps} skipped "
+        f"(scale backoff) of {group + 1} groups, scale now "
+        f"{t_amp.scaler.get_scale():.0f}"
+    )
+
+    # Clipping must see real gradient units, i.e. gradients are unscaled first.
+    # With a scale of ~65536 an unscaled grad_norm would be astronomically large.
+    assert metrics["grad_norm"] < 1e4, (
+        f"grad_norm {metrics['grad_norm']:.3e} looks like it still carries the "
+        f"AMP loss scale ({t_amp.scaler.get_scale():.0f})"
+    )
+    print(f"PASS  gradients unscaled before clipping (grad_norm={metrics['grad_norm']:.3f})")
 
     print("\nAll checks passed.")
     dist.destroy_process_group()
