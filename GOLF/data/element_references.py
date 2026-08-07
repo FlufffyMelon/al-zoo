@@ -37,8 +37,9 @@ def load_element_references(
     Args:
         path: ``.npz`` holding a ``coeff`` array, or None for the bundled MPTrj
             references.
-        scale: Multiplied into the coefficients. The references are in eV, so
-            pass the eV->Hartree factor when the pipeline runs in Hartree.
+        scale: Multiplied into the coefficients. The references are in eV and
+            the materials pipeline runs in eV, so the default of 1.0 is what
+            that path uses; the argument exists for pipelines in other units.
     """
     path = path or MPTRJ_ELEMENT_REFERENCES
     with np.load(path) as data:

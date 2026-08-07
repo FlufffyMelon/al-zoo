@@ -46,7 +46,6 @@ VASP_FLAGS = {
     "lwave": False,
     "lcharg": False,
 }
-EV_TO_HARTREE = 0.03674932217565499
 
 
 def pyg_data2ase_atoms(pyg_data):
@@ -107,10 +106,14 @@ def run_vasp(work_path, num_threads, task):
     except Exception:
         return conformation_id, step, None, None
 
-    # GOLF expects Hartree and Hartree/Angstrom.
-    energy_hartree = atoms_calc.get_potential_energy() * EV_TO_HARTREE
-    forces_hartree_per_ang = atoms_calc.get_forces() * EV_TO_HARTREE
-    return conformation_id, step, energy_hartree, forces_hartree_per_ang
+    # Returned in VASP's native eV and eV/Angstrom, which is what the materials
+    # pipeline uses end to end (dataset labels, element references, model).
+    # NOTE: the psi4 worker (worker.py) returns Hartree, because the molecular
+    # pipeline is Hartree throughout. The two clients deliberately differ; the
+    # units come from whichever oracle a config selects.
+    energy_ev = atoms_calc.get_potential_energy()
+    forces_ev_per_ang = atoms_calc.get_forces()
+    return conformation_id, step, energy_ev, forces_ev_per_ang
 
 
 if __name__ == "__main__":

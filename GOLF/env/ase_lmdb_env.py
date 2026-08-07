@@ -11,9 +11,10 @@ leaves the rest of the env machinery untouched.
 ``get_molecule`` returns the same dict shape ``reset_single_env`` already expects,
 plus ``cell`` and ``pbc``.
 
-Units: MPTrj energies/forces are VASP eV and eV/A. GOLF works in Hartree
-throughout, so set ``energy_scale``/``force_scale`` to ``EV_TO_HARTREE`` in the
-config rather than converting here.
+Units: eV and eV/A, unconverted. MPTrj labels are native VASP eV and
+``vasp_worker.py`` returns eV, so the materials pipeline is eV end to end and
+``energy_scale``/``force_scale`` stay at 1.0. (The molecular pipeline and its
+psi4 worker are Hartree end to end; the two never mix within one run.)
 """
 
 from typing import Optional

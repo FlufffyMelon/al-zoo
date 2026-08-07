@@ -10,6 +10,8 @@ import argparse
 import os
 import sys
 
+import torch
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ.setdefault("RANK", "0")
@@ -102,8 +104,6 @@ def main() -> int:
                 # Reproduce GOLFTrainer's optimizer/scheduler construction
                 # without DDP (which needs CUDA and a process group), so the
                 # actual config values are exercised.
-                import torch
-
                 optimizer = instantiate(cfg.trainer.optimizer)(model.parameters())
                 sched_partial = instantiate(cfg.trainer.lr_scheduler)
                 assert sched_partial.func is torch.optim.lr_scheduler.OneCycleLR
@@ -145,8 +145,8 @@ def main() -> int:
                     cfg.genuine_oracle._target_ == "GOLF.env.DFTOracle"
                 ), cfg.genuine_oracle._target_
                 # The oracle must reference VASP energies with the same
-                # coefficients the dataset/env use, scaled to Hartree because
-                # vasp_worker already converts.
+                # coefficients the dataset/env use. Both are eV now, so they are
+                # the identical tensor with no scaling in between.
                 assert (
                     cfg.genuine_oracle.atomrefs._target_
                     == "GOLF.data.load_element_references"
@@ -155,11 +155,20 @@ def main() -> int:
                 dataset_refs = instantiate(
                     {"_target_": "GOLF.data.load_element_references", "scale": 1.0}
                 )
-                # Relative tolerance: the coefficients are stored as float32.
-                ratio = (oracle_refs[6] / dataset_refs[6]).item()
-                assert abs(ratio - cfg.ev_to_hartree) / cfg.ev_to_hartree < 1e-6, ratio
-                print("PASS  VASP oracle references == dataset references (Hartree)")
+                assert torch.equal(oracle_refs, dataset_refs), (
+                    "oracle and dataset element references differ"
+                )
+                print("PASS  VASP oracle references == dataset references (eV)")
                 assert cfg.genuine_oracle.wait_data_timeout > 3600
+                # The MVE threshold is dimensional: variance of force magnitude,
+                # so (eV/A)^2. The molecular default is 1e-4 (Hartree/A)^2, which
+                # is 740x smaller in these units -- the materials path must not
+                # inherit it.
+                thr = cfg.surrogate_oracle.force_threshold_strategy.threshold
+                assert thr > 1e-3, (
+                    f"force threshold {thr} looks like the Hartree value; the "
+                    "materials config should use mve_oracle_materials.yaml"
+                )
                 assert (
                     cfg.surrogate_oracle._target_
                     == "GOLF.uncertainty.surrogate_oracles.MVEOracle"
@@ -168,10 +177,12 @@ def main() -> int:
 
                 env = instantiate(cfg.wrapper.env)
                 assert type(env).__name__ == "AseLmdbOptimizationWrapper"
-                assert abs(env.energy_scale - 0.03674932217565499) < 1e-12, (
-                    f"energy_scale={env.energy_scale}, expected eV->Hartree"
+                # Native eV: MPTrj labels and vasp_worker output are both eV.
+                assert env.energy_scale == 1.0 and env.force_scale == 1.0, (
+                    f"energy_scale={env.energy_scale}, force_scale={env.force_scale}; "
+                    "the materials pipeline should not rescale"
                 )
-                print(f"PASS  env: {type(env).__name__}, eV->Hartree scaling applied")
+                print(f"PASS  env: {type(env).__name__}, native eV (no rescaling)")
 
     print("\nAll checks passed.")
     return 0

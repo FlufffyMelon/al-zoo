@@ -1,0 +1,18 @@
+_target_: GOLF.uncertainty.surrogate_oracles.MVEOracle
+
+# Materials variant of mve_oracle.yaml. Separate file because the threshold is
+# dimensional: the molecular pipeline runs in Hartree and this one in eV.
+#
+# The model predicts a variance of the force magnitude, so the units are
+# (energy/Angstrom)^2 and the threshold scales by (eV per Hartree)^2 =
+# 27.211386^2 = 740.46. The molecular default of 1e-4 (Hartree/A)^2 therefore
+# maps to 7.4e-2 (eV/A)^2.
+#
+# This only keeps the *units* consistent. The value itself was tuned for
+# DimeNet++ on molecules and will not transfer to EquiformerV3 on MPTrj —
+# retune it against the pretrained checkpoint's actual variance distribution
+# before trusting the active-learning selection rate.
+force_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 7.4e-2
+verbose: false

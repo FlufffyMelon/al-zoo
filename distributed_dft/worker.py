@@ -81,7 +81,10 @@ def pyg_data2ase_atoms(pyg_data):
 
 
 def get_dft_forces_energy(mol):
-    # Energy in Hartrees, force in Hatrees/Angstrom
+    # Energy in Hartrees, force in Hatrees/Angstrom.
+    # NOTE: the VASP worker (vasp_worker.py) returns eV and eV/Angstrom instead.
+    # The molecular pipeline is Hartree throughout and the materials pipeline is
+    # eV throughout, so each client emits what its own configs expect.
     try:
         gradient, wfn = psi4.driver.gradient(
             FUNCTIONAL_STRING, **{"molecule": mol, "return_wfn": True}

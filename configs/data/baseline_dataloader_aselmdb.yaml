@@ -1,8 +1,8 @@
 train_dataset:
   _target_: GOLF.data.AseLmdbDataset
   db_path: ${db_path}
-  energy_scale: ${ev_to_hartree}
-  force_scale: ${ev_to_hartree}
+  energy_scale: 1.0
+  force_scale: 1.0
   transform: null
   element_references: ${element_references}
 
@@ -20,8 +20,8 @@ train_dataloader:
 eval_dataset:
   _target_: GOLF.data.AseLmdbDataset
   db_path: ${eval_db_path}
-  energy_scale: ${ev_to_hartree}
-  force_scale: ${ev_to_hartree}
+  energy_scale: 1.0
+  force_scale: 1.0
   transform: null
   element_references: ${element_references}
 

@@ -21,7 +21,8 @@ from GOLF.data import AseLmdbDataset  # noqa: E402
 from GOLF.env import AseLmdbEnv  # noqa: E402
 from GOLF.models import EquiformerV3MVE  # noqa: E402
 
-EV_TO_HARTREE = 0.03674932217565499
+# The materials pipeline is eV end to end; nothing is rescaled.
+ENERGY_SCALE = 1.0
 
 MODEL_KWARGS = dict(
     use_pbc=True,
@@ -71,8 +72,8 @@ def main() -> int:
     # 1. Dataset path (used for baseline pretraining and GOLF eval).
     dataset = AseLmdbDataset(
         db_path=args.db_path,
-        energy_scale=EV_TO_HARTREE,
-        force_scale=EV_TO_HARTREE,
+        energy_scale=ENERGY_SCALE,
+        force_scale=ENERGY_SCALE,
     )
     print(f"AseLmdbDataset: {len(dataset)} structures")
     assert len(dataset) > 0
@@ -86,18 +87,29 @@ def main() -> int:
     elements = sorted({int(z) for d in samples for z in d.z})
     print(f"      natoms={counts} elements={elements}")
 
-    # Energies must land in Hartree, not eV. MPTrj total energies run to
-    # hundreds of eV, so the scaled magnitudes should be ~27x smaller.
+    # Energies must be raw eV, not Hartree. MPTrj uncorrected total energies sit
+    # around -3 to -9 eV/atom; in Hartree the same numbers would be ~27x smaller,
+    # so per-atom magnitude is a direct unit check.
     energies = torch.cat([d.energy for d in samples])
-    print(f"      energy (Hartree) min={energies.min():.3f} max={energies.max():.3f}")
+    per_atom = torch.tensor(
+        [float(d.energy) / int(d.natoms[0]) for d in samples]
+    )
+    print(
+        f"      energy (eV) min={energies.min():.3f} max={energies.max():.3f}; "
+        f"per-atom {per_atom.min():.3f}..{per_atom.max():.3f} eV/atom"
+    )
+    assert per_atom.abs().min() > 0.5, (
+        f"per-atom energies {per_atom.tolist()} look too small for eV - "
+        "is something still converting to Hartree?"
+    )
 
     # 1b. Element references must shrink the composition-driven spread in the
     #     energy target, which is the whole point of subtracting them.
     n_stat = min(256, len(dataset))
     referenced = AseLmdbDataset(
         db_path=args.db_path,
-        energy_scale=EV_TO_HARTREE,
-        force_scale=EV_TO_HARTREE,
+        energy_scale=ENERGY_SCALE,
+        force_scale=ENERGY_SCALE,
         element_references=True,
     )
     raw_per_atom = torch.tensor(
@@ -111,7 +123,7 @@ def main() -> int:
     )
     print(
         f"      per-atom energy std over {n_stat}: "
-        f"raw={raw_per_atom.std():.4f} referenced={ref_per_atom.std():.4f} Hartree"
+        f"raw={raw_per_atom.std():.4f} referenced={ref_per_atom.std():.4f} eV"
     )
     assert ref_per_atom.std() < raw_per_atom.std(), (
         "element references did not reduce energy spread"
