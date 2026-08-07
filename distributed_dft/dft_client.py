@@ -7,6 +7,7 @@ import time
 import pickle
 import shutil
 import subprocess
+import sys
 import traceback
 import uuid
 from typing import Optional, Tuple, Any
@@ -109,7 +110,11 @@ def run_dft_worker(
         # Run the DFT worker as a subprocess
         completed_process = subprocess.run(
             [
-                "python",
+                # sys.executable, not "python": the worker must run under the
+                # same interpreter as the client, and some images (the VASP
+                # container among them) ship only `python3`, so a bare "python"
+                # fails with FileNotFoundError before the calculation starts.
+                sys.executable,
                 dft_script_path,
                 "--task_path",
                 task_path,

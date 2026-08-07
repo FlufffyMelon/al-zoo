@@ -21,7 +21,17 @@ if __name__ == "__main__":
 from distributed_dft.utils import str_to_bool
 
 
-VASP_POTENTIALS_DIR = os.environ.get("VASP_PP_PATH", "/home/workspace/potpaw_PBE/")
+# ASE resolves POTCARs as $VASP_PP_PATH/potpaw_<XC>/<element>/POTCAR, so this
+# must be the directory *containing* potpaw_PBE, not potpaw_PBE itself. The
+# previous default pointed one level too deep and no POTCAR would be found.
+VASP_POTENTIALS_DIR = os.environ.get("VASP_PP_PATH", "/home/workspace")
+
+# Brillouin-zone sampling density in A^-1. Without it ASE writes a 1x1x1
+# KPOINTS, which is meaningless for a periodic solid: on the 2-atom Si
+# primitive cell that alone moves the total energy by ~17 eV (+6.56 eV instead
+# of -10.84 eV). Match this to whatever produced the training labels.
+VASP_KSPACING = float(os.environ.get("VASP_KSPACING", "0.22"))
+
 VASP_FLAGS = {
     "ibrion": -1,
     "nsw": 0,
@@ -29,18 +39,25 @@ VASP_FLAGS = {
     "isym": 0,
     "lreal": "Auto",
     "symprec": 1e-10,
+    # NOTE: MPTrj/Materials Project labels were produced at ENCUT 520. 900 is
+    # far more expensive and, more importantly, not the same level of theory as
+    # the training data.
     "encut": 900.0,
     # Force labels drive the GOLF optimizer, so converge tighter than the
     # 1e-3 used for plain energy screening.
     "ediff": 1e-5,
     "nelm": 100,
     "ncore": 2,
-    "gga": "RP",
+    # No "gga" override: it previously said "RP" (RPBE), which contradicts the
+    # PBE potentials and xc selected here and shifts Si by 0.53 eV. ASE maps
+    # xc="PBE" to GGA=PE on its own.
     "pp": "PBE",
     "xc": "PBE",
     "setups": "minimal",
     "algo": "Normal",
     "prec": "Accurate",
+    "kspacing": VASP_KSPACING,
+    "kgamma": True,
     # Charge/wavefunction dumps are large and nothing downstream reads them.
     "laechg": False,
     "lwave": False,

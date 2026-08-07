@@ -49,7 +49,11 @@ CONDA_ENV="${CONDA_ENV:-golf_dft_env}"
 WORKER_SCRIPT="${WORKER_SCRIPT:-worker.py}"
 VASP_BIN="${VASP_BIN:-/tmp/vasp.6.4.0/bin/vasp_std}"
 VASP_MPI_LAUNCHER="${VASP_MPI_LAUNCHER:-mpiexec}"
-VASP_PP_PATH="${VASP_PP_PATH:-/home/workspace/potpaw_PBE/}"
+# Directory *containing* potpaw_PBE: ASE looks up
+# $VASP_PP_PATH/potpaw_PBE/<element>/POTCAR.
+VASP_PP_PATH="${VASP_PP_PATH:-/home/workspace}"
+# Brillouin-zone sampling, A^-1. Must match the training labels.
+VASP_KSPACING="${VASP_KSPACING:-0.22}"
 
 ACTION="deploy"
 HOSTS=()
@@ -307,6 +311,7 @@ export PYTHONPATH="\$DEPLOY_DIR"
 export VASP_BIN="${VASP_BIN}"
 export VASP_MPI_LAUNCHER="${VASP_MPI_LAUNCHER}"
 export VASP_PP_PATH="${VASP_PP_PATH}"
+export VASP_KSPACING="${VASP_KSPACING}"
 
 # Cap thread pools for the client process and any child it spawns, so BLAS/OpenMP
 # honour the per-worker budget from import time (prevents CPU oversubscription).
