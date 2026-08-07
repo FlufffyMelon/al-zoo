@@ -107,13 +107,17 @@ def main() -> int:
                 optimizer = instantiate(cfg.trainer.optimizer)(model.parameters())
                 sched_partial = instantiate(cfg.trainer.lr_scheduler)
                 assert sched_partial.func is torch.optim.lr_scheduler.OneCycleLR
+
+                # Mirror GOLFTrainer: the horizon is in optimizer steps, so the
+                # batch count is divided by grad_accumulation_steps.
+                accum = cfg.trainer.grad_accumulation_steps
+                assert accum >= 1, accum
                 steps_per_epoch, epochs = 100, cfg.max_epochs_num
-                scheduler = sched_partial(
-                    optimizer, steps_per_epoch=steps_per_epoch, epochs=epochs
-                )
+                total_steps = max(1, -(-(steps_per_epoch * epochs) // accum))
+                scheduler = sched_partial(optimizer, total_steps=total_steps)
                 start_lr = optimizer.param_groups[0]["lr"]
                 seen = [start_lr]
-                for _ in range(steps_per_epoch * epochs - 1):
+                for _ in range(total_steps - 1):
                     optimizer.step()
                     scheduler.step()
                     seen.append(optimizer.param_groups[0]["lr"])
@@ -121,8 +125,9 @@ def main() -> int:
                 assert abs(peak - 5.0e-5) / 5.0e-5 < 0.02, f"peak lr {peak:.2e}"
                 assert start_lr < peak and end < peak, (start_lr, peak, end)
                 print(
-                    f"PASS  OneCycle LR path: {start_lr:.2e} -> {peak:.2e} -> {end:.2e} "
-                    f"over {steps_per_epoch * epochs} steps"
+                    f"PASS  OneCycle LR path: {start_lr:.2e} -> {peak:.2e} -> "
+                    f"{end:.2e} over {total_steps} optimizer steps "
+                    f"({steps_per_epoch * epochs} batches / accum {accum})"
                 )
 
             refs = instantiate(

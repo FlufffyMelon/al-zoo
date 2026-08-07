@@ -35,6 +35,9 @@ force_loss:
 energy_loss_coef: 1.0
 force_loss_coef: 0.01
 batch_size: ${batch_size}
+
+# Effective batch = batch_size * num_gpus * grad_accumulation_steps.
+grad_accumulation_steps: ${grad_accumulation_steps}
 # clip_value is the max_norm passed to clip_grad_norm_. 100 matches upstream's
 # clip_grad_norm; it is a loose clip that rarely binds.
 clip_value: 100.0

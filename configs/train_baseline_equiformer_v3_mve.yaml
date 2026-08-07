@@ -15,6 +15,11 @@ job_type: train_baseline
 max_epochs_num: 10
 batch_size: 8
 eval_batch_size: 8
+
+# Gradient accumulation: effective batch = batch_size * num_gpus * this.
+# Upstream MPTrj uses an effective batch of 256 (8 x 8 GPUs x 4); on 4 GPUs,
+# 8 x 4 x 8 = 256. Set to 1 to disable.
+grad_accumulation_steps: 8
 forces_norm_limit: 10.0
 
 # Logging parameters

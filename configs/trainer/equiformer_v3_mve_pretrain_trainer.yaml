@@ -50,3 +50,7 @@ energy_loss_coef: 1.0
 force_loss_coef: 0.01
 batch_size: ${batch_size}
 clip_value: 100.0
+
+# Effective batch = batch_size * num_gpus * grad_accumulation_steps.
+# Upstream MPTrj trains at 8 x 8 GPUs x 4 = 256; on 4 GPUs, 8 x 4 x 8 matches.
+grad_accumulation_steps: ${grad_accumulation_steps}

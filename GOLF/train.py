@@ -1,6 +1,7 @@
 import glob
 import os
 import time
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional
 import numpy as np
 import json
@@ -40,6 +41,7 @@ class GOLFTrainer:
         onecycle_steps_per_epoch: Optional[int] = None,
         onecycle_epochs: Optional[int] = None,
         resettable_steps_per_cycle: Optional[int] = None,
+        grad_accumulation_steps: int = 1,
     ) -> None:
         """
         Args:
@@ -55,6 +57,11 @@ class GOLFTrainer:
             onecycle_steps_per_epoch (int, optional): Steps per epoch for OneCycleLR
             onecycle_epochs (int, optional): Total epochs for OneCycleLR
             resettable_steps_per_cycle (int, optional): Steps per cycle for resettable schedulers
+            grad_accumulation_steps (int): Number of batches to accumulate
+                gradients over before stepping the optimizer. The effective
+                batch size becomes
+                ``batch_size * world_size * grad_accumulation_steps``.
+                1 (the default) reproduces the previous behaviour exactly.
         """
         self.local_rank = int(os.environ["LOCAL_RANK"])
         self.world_size = dist.get_world_size()
@@ -70,22 +77,40 @@ class GOLFTrainer:
 
         self.optimizer = optimizer(self.nnp.parameters())
 
-        # Construct scheduler based on type
+        if grad_accumulation_steps < 1:
+            raise ValueError(
+                f"grad_accumulation_steps must be >= 1, got {grad_accumulation_steps}"
+            )
+        self.grad_accumulation_steps = int(grad_accumulation_steps)
+        # Counts batches seen since the last optimizer step.
+        self._accumulated_batches = 0
+        self._last_grad_norm = 0.0
+
+        # Construct scheduler based on type.
+        # Callers hand over batch counts; per-batch schedulers advance once per
+        # optimizer step, so the horizon must be converted or OneCycleLR will
+        # raise once it is stepped past total_steps.
         if lr_scheduler.func is torch.optim.lr_scheduler.OneCycleLR:
             assert onecycle_steps_per_epoch and onecycle_epochs, (
                 "OneCycleLR requires steps_per_epoch and epochs"
             )
+            # total_steps rather than steps_per_epoch/epochs: the two are
+            # mutually exclusive in OneCycleLR, and only the total can express a
+            # horizon that does not divide evenly by the accumulation factor.
+            # Rounded up, so we under-run the schedule rather than over-step it.
             self.lr_scheduler = lr_scheduler(
                 self.optimizer,
-                steps_per_epoch=onecycle_steps_per_epoch,
-                epochs=onecycle_epochs,
+                total_steps=self._to_optimizer_steps(
+                    onecycle_steps_per_epoch * onecycle_epochs
+                ),
             )
         elif is_resettable_scheduler_class(lr_scheduler.func):
             assert resettable_steps_per_cycle, (
                 f"{lr_scheduler.func.__name__} requires resettable_steps_per_cycle"
             )
             self.lr_scheduler = lr_scheduler(
-                self.optimizer, steps_per_cycle=resettable_steps_per_cycle
+                self.optimizer,
+                steps_per_cycle=self._to_optimizer_steps(resettable_steps_per_cycle),
             )
         else:
             self.lr_scheduler = lr_scheduler(self.optimizer)
@@ -97,6 +122,11 @@ class GOLFTrainer:
         self.batch_size = batch_size
         self.clip_value = clip_value
         self.total_it = 0
+
+    def _to_optimizer_steps(self, num_batches: int) -> int:
+        """Convert a count of batches into the number of optimizer steps it yields."""
+        # Ceil division: a trailing partial group still produces a step.
+        return max(1, -(-int(num_batches) // self.grad_accumulation_steps))
 
     def _is_per_batch_scheduler(self) -> bool:
         """Check if scheduler should be stepped per-batch (not per-epoch)."""
@@ -116,7 +146,20 @@ class GOLFTrainer:
     def reset_for_new_cycle(
         self, steps_per_cycle: int = None, reset_optimizer: bool = False
     ) -> None:
-        """Reset scheduler and optionally optimizer for a new data collection cycle."""
+        """Reset scheduler and optionally optimizer for a new data collection cycle.
+
+        ``steps_per_cycle`` arrives as a batch count (update_model passes
+        ``num_epochs * len(train_dataloader)``) and is converted to optimizer
+        steps here.
+        """
+        # Drop any gradients left over from a partial accumulation group so the
+        # new cycle starts clean.
+        self.optimizer.zero_grad(set_to_none=True)
+        self._accumulated_batches = 0
+
+        if steps_per_cycle is not None:
+            steps_per_cycle = self._to_optimizer_steps(steps_per_cycle)
+
         if reset_optimizer:
             # Reset optimizer state while preserving param_groups config
             for group in self.optimizer.param_groups:
@@ -136,6 +179,50 @@ class GOLFTrainer:
         metrics = {}
 
         batch = batch.to(self.local_rank)
+
+        self._accumulated_batches += 1
+        is_boundary = self._accumulated_batches >= self.grad_accumulation_steps
+
+        # DDP all-reduces gradients during backward. On non-boundary batches
+        # that traffic is wasted, since the gradients are not consumed until the
+        # group closes, so suppress it and sync once per optimizer step.
+        sync_context = (
+            self.nnp.no_sync()
+            if (not is_boundary and isinstance(self.nnp, DDP))
+            else nullcontext()
+        )
+
+        with sync_context:
+            metrics, output, total_loss = self._forward_backward(batch)
+
+        if is_boundary:
+            # Clip gradients
+            grad_norm = nn.utils.clip_grad_norm_(
+                self.nnp.parameters(), self.clip_value
+            )
+            self._last_grad_norm = float(grad_norm)
+
+            # Update
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+            self._accumulated_batches = 0
+
+            # Per-batch scheduler step (once per optimizer step, not per batch)
+            if self._is_per_batch_scheduler():
+                self.lr_scheduler.step()
+
+            # Increase iteration count
+            self.total_it += 1
+        else:
+            grad_norm = torch.tensor(
+                self._last_grad_norm, device=self.local_rank, dtype=torch.float
+            )
+
+        return self._reduce_and_log(metrics, output, total_loss, grad_norm, batch)
+
+    def _forward_backward(self, batch: Batch):
+        """Forward pass and backward for a single (micro-)batch."""
+        metrics = {}
 
         # Forward pass
         output = self.nnp(batch, train=True)
@@ -165,19 +252,28 @@ class GOLFTrainer:
             + self.energy_loss_coef * energy_loss_value
         )
 
-        # Backprop
-        self.optimizer.zero_grad()
-        total_loss.backward()
+        # Backprop. Scale so the accumulated gradient equals the mean over the
+        # whole effective batch rather than its sum. zero_grad happens after the
+        # optimizer step, not here, so gradients survive across the group.
+        (total_loss / self.grad_accumulation_steps).backward()
 
-        # Clip gradients
-        grad_norm = nn.utils.clip_grad_norm_(self.nnp.parameters(), self.clip_value)
+        # Handed to _reduce_and_log, which all-reduces and pops them.
+        metrics["_energy_loss"] = energy_loss_value
+        metrics["_force_loss"] = force_loss_value
+        return metrics, output, total_loss
 
-        # Update
-        self.optimizer.step()
-
-        # Per-batch scheduler step
-        if self._is_per_batch_scheduler():
-            self.lr_scheduler.step()
+    def _reduce_and_log(
+        self,
+        metrics: Dict,
+        output: Dict,
+        total_loss: torch.Tensor,
+        grad_norm: torch.Tensor,
+        batch: Batch,
+    ) -> Dict[str, float]:
+        predicted_energy = output["energy"]
+        predicted_forces = output["forces"]
+        energy_loss_value = metrics.pop("_energy_loss")
+        force_loss_value = metrics.pop("_force_loss")
 
         # Distributed metric reduction
         with torch.no_grad():
@@ -216,10 +312,8 @@ class GOLFTrainer:
                 beta_mean = output["beta"].mean()
                 dist.all_reduce(beta_mean, op=dist.ReduceOp.SUM)
 
-        # Increase iteration count
-        self.total_it += 1
-
-        # Log metrics
+        # Log metrics. total_it counts optimizer steps (incremented in update()),
+        # so with accumulation it no longer tracks batches seen.
         metrics["Total_training_steps"] = self.total_it
         metrics["train/loss"] = total_loss.item() / self.world_size
         metrics["train/energy_loss"] = energy_loss_value.item() / self.world_size
