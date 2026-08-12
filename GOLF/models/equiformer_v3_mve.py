@@ -138,18 +138,32 @@ class EquiformerV3MVE(EquiformerV3_OC):
         return energy_variance, force_variance
 
     @torch.enable_grad()
-    def forward(self, data):
-        # @torch.enable_grad() so gradient-based forces still work when the actor
-        # calls us inside torch.no_grad() (same reason as DimeNetPlusPlusMVE).
+    def predict(self, data) -> dict:
+        """Full output dict, including stress when the model regresses it.
+
+        ``forward`` has to return the 4-tuple ``ActorMVE`` unpacks, which leaves
+        no room for stress. Downstream consumers that need it -- notably ASE
+        cell relaxation, where FrechetCellFilter differentiates against the cell
+        -- should call this instead.
+
+        @torch.enable_grad() so gradient-based forces survive a no_grad() caller
+        (same reason as DimeNetPlusPlusMVE).
+        """
         data = self._prepare_inputs(data)
-
-        outputs = super().forward(data)
-
-        energy = outputs["energy"]
-        forces = outputs.get("forces")
+        outputs = dict(super().forward(data))
 
         energy_variance, force_variance = self._predict_variances(
             data.pos.shape[0], data.pos.device
         )
+        outputs["energy_variance"] = energy_variance
+        outputs["forces_variance"] = force_variance
+        return outputs
 
-        return energy, forces, energy_variance, force_variance
+    def forward(self, data):
+        outputs = self.predict(data)
+        return (
+            outputs["energy"],
+            outputs.get("forces"),
+            outputs["energy_variance"],
+            outputs["forces_variance"],
+        )
