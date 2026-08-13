@@ -158,6 +158,59 @@ class EquiformerV3MVE(EquiformerV3_OC):
         with grad_ctx:
             return self._predict(data)
 
+    def generate_graph(self, *args, **kwargs):
+        """Never hand an edgeless graph to the backbone.
+
+        An L-BFGS trajectory driven by non-conservative direct forces can pull a
+        structure apart until nothing is inside the cutoff. The backbone then
+        dies deep inside the edge pipeline on ``view(-1)`` over an empty tensor
+        -- in edge_rot_mat, radial_function, so2_ops, and so on; patching each
+        site in turn is endless.
+
+        Instead, inject a single self-loop at exactly max_radius. The
+        polynomial envelope is zero there, so it contributes nothing physical,
+        but every tensor downstream has a row and the forward completes. The
+        geometry is already diverged; GOLF's own divergence handling should be
+        what decides its fate, not a crash.
+        """
+        (
+            edge_index,
+            edge_distance,
+            edge_distance_vec,
+            cell_offsets,
+            cell_offset_distances,
+            neighbors,
+        ) = super().generate_graph(*args, **kwargs)
+
+        if edge_index.shape[1] == 0:
+            device = edge_index.device
+            edge_index = torch.zeros((2, 1), dtype=torch.long, device=device)
+            edge_distance = torch.full(
+                (1,), self.max_radius, dtype=edge_distance.dtype, device=device
+            )
+            edge_distance_vec = torch.tensor(
+                [[self.max_radius, 0.0, 0.0]],
+                dtype=edge_distance_vec.dtype,
+                device=device,
+            )
+            cell_offsets = torch.zeros(
+                (1, 3), dtype=cell_offsets.dtype, device=device
+            )
+            cell_offset_distances = torch.zeros(
+                (1, 3), dtype=cell_offset_distances.dtype, device=device
+            )
+            neighbors = torch.zeros_like(neighbors)
+            neighbors[0] = 1
+
+        return (
+            edge_index,
+            edge_distance,
+            edge_distance_vec,
+            cell_offsets,
+            cell_offset_distances,
+            neighbors,
+        )
+
     def _predict(self, data) -> dict:
         data = self._prepare_inputs(data)
         outputs = dict(super().forward(data))

@@ -6,6 +6,7 @@ import threading
 import time
 import pickle
 import shutil
+import signal
 import subprocess
 import sys
 import traceback
@@ -29,6 +30,36 @@ HEARTBEAT_TTL = 90
 
 # How long brpoplpush blocks waiting for a task before looping (seconds).
 CLAIM_TIMEOUT = 10
+
+
+def _kill_process_group(process: "subprocess.Popen", logger) -> None:
+    """Terminate the worker and every process it launched.
+
+    The worker shells out to mpiexec, which forks the MPI ranks. Killing only
+    the worker leaves those ranks running; because start_new_session puts the
+    worker in its own process group, signalling the group reaches all of them.
+    """
+    try:
+        pgid = os.getpgid(process.pid)
+    except ProcessLookupError:
+        return
+
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                f"DFT worker group {pgid} survived {signal.Signals(sig).name}; escalating"
+            )
+    try:
+        process.communicate(timeout=5)
+    except Exception:  # noqa: BLE001 - best effort cleanup
+        pass
 
 
 def run_dft_worker(
@@ -107,8 +138,14 @@ def run_dft_worker(
         if call_scratch:
             env["PSI4_SCRATCH_DIR"] = call_scratch
 
-        # Run the DFT worker as a subprocess
-        completed_process = subprocess.run(
+        # Run the DFT worker as a subprocess.
+        #
+        # Popen rather than subprocess.run, and start_new_session so the child
+        # leads its own process group: on timeout, run() would kill only the
+        # direct child (mpiexec) and the MPI ranks it spawned would survive as
+        # orphans. Observed VASP ranks still running 3492s after a 600s timeout,
+        # several per host, quietly eating the cores the next task needs.
+        completed_process = subprocess.Popen(
             [
                 # sys.executable, not "python": the worker must run under the
                 # same interpreter as the client, and some images (the VASP
@@ -126,8 +163,18 @@ def run_dft_worker(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=timeout_seconds,
             env=env,
+            start_new_session=True,
+        )
+        try:
+            stdout_data = completed_process.communicate(timeout=timeout_seconds)[0]
+        except subprocess.TimeoutExpired:
+            _kill_process_group(completed_process, logger)
+            raise
+        completed_process = subprocess.CompletedProcess(
+            args=completed_process.args,
+            returncode=completed_process.returncode,
+            stdout=stdout_data,
         )
 
         # Log stdout from worker process at debug level

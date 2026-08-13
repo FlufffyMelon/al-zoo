@@ -87,11 +87,17 @@ class RadialFunction(torch.nn.Module):
     def forward(self, inputs):
         outputs = self.net(inputs)
         if self.use_expand:
+            # LOCAL CHANGE (not upstream): with zero edges the -1 in view() is
+            # ambiguous and torch raises. An edgeless graph only arises from a
+            # geometry an L-BFGS trajectory has already pulled apart, which the
+            # pipeline should mark diverged rather than crash on, so reshape
+            # explicitly instead.
             if not self.use_rad_l_parametrization:
-                # Convert to the format that can be directly multiplied with SO(2) features
-                outputs = outputs.view(outputs.shape[0], self.num_m_components, -1)
+                groups = self.num_m_components
             else:
-                # Convert to the format that can be directly multiplied with SO(3) features
-                outputs = outputs.view(outputs.shape[0], (self.lmax + 1), -1)
+                groups = self.lmax + 1
+            outputs = outputs.reshape(
+                outputs.shape[0], groups, outputs.shape[-1] // groups
+            )
             outputs = torch.index_select(outputs, dim=1, index=self.expand_index)    
         return outputs
