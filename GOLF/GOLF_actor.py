@@ -79,6 +79,14 @@ class Actor(BasicActor):
         self._save_last_output(energy, forces)
         if train:
             return {"forces": forces, "energy": energy}
+        # Detach outside training. The conformation optimizer assigns forces
+        # straight to `pos.grad`; a tensor that still carries grad_fn pins the
+        # whole forward graph for the life of the optimizer, and with a direct
+        # force head (where forces come from the forward pass rather than
+        # autograd.grad, which drops the graph when create_graph=False) that
+        # retains one graph per L-BFGS step per structure until CUDA runs out.
+        forces = forces.detach()
+        energy = energy.detach()
         forces = self._limit_forces_norm(forces, get_atoms_indices_range(batch))
         return {"forces": forces, "energy": energy}
 
@@ -121,6 +129,12 @@ class ActorMVE(Actor):
                 "energy_variance": energy_variance,
                 "forces_variance": force_variance,
             }
+        # See Actor.forward: detaching at inference is what stops the optimizer
+        # from retaining a forward graph per step via pos.grad.
+        forces = forces.detach()
+        energy = energy.detach()
+        energy_variance = energy_variance.detach()
+        force_variance = force_variance.detach()
         forces = self._limit_forces_norm(forces, get_atoms_indices_range(batch))
 
         return {

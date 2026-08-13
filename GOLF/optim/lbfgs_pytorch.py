@@ -252,9 +252,13 @@ class LBFGS(Optimizer):
             if p.grad is None:
                 view = p.new(p.numel()).zero_()
             elif p.grad.is_sparse:
-                view = p.grad.to_dense().view(-1)
+                view = p.grad.to_dense().reshape(-1)
             else:
-                view = p.grad.view(-1)
+                # reshape, not view: a direct force head produces forces through
+                # narrow(), so the gradient can be non-contiguous and view(-1)
+                # raises "size is not compatible with input tensor's size and
+                # stride". reshape falls back to a copy only when it must.
+                view = p.grad.reshape(-1)
             views.append(view)
         return torch.cat(views, 0)
 

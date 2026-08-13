@@ -135,11 +135,20 @@ def train_baseline(cfg: DictConfig):
 
 def train_GOLF(cfg: DictConfig):
     experiment_folder = create_exp_folder(cfg)
-    # Extend NCCL heartbeat timeout so the watchdog does not abort the process
-    # during the long collection loop (no NCCL collectives for ~several minutes).
-    os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "7200")
+    # Extend NCCL timeouts so the watchdog does not abort during the collection
+    # loop, where one rank waits on the genuine oracle while the others sit in a
+    # collective. "several minutes" holds for the psi4/molecular oracle; a VASP
+    # queue is far slower -- 50 MPTrj conformations over 8 workers exceeded two
+    # hours and killed rank 1 with a collective timeout. Overridable so a
+    # deployment can raise it further.
+    collective_timeout = int(os.environ.get("GOLF_NCCL_TIMEOUT_SEC", "86400"))
+    os.environ.setdefault(
+        "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(collective_timeout)
+    )
     # Initialize the distributed environment
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(seconds=7200))
+    dist.init_process_group(
+        backend="nccl", timeout=datetime.timedelta(seconds=collective_timeout)
+    )
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
     torch.cuda.set_device(local_rank)

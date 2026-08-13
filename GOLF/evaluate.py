@@ -8,6 +8,21 @@ from GOLF.uncertainty.surrogate_oracles import RdkitOracle
 from GOLF.utils import KCAL2HARTREE, recollate_batch
 
 
+def _delta_to_optimal(state, env, index: int) -> Optional[float]:
+    """Energy above this conformation's known optimum, if the dataset has one.
+
+    The molecular LMDBs store an ``optimal_energy`` per conformation, which is
+    what "how much of the available energy did the policy recover" is measured
+    against. Materials datasets (MPTrj via aselmdb) have no such reference, so
+    every metric derived from it is undefined there and is skipped rather than
+    crashing the evaluation.
+    """
+    optimal_energy = getattr(env, "optimal_energy", None)
+    if optimal_energy is None or optimal_energy[index] is None:
+        return None
+    return (state.energy[index] - optimal_energy[index]).item()
+
+
 def evaluate_during_training(
     policy,
     actor,
@@ -52,9 +67,9 @@ def evaluate_during_training(
     # Calculate optimal delta energy DFT for initial states
     for i in range(state.num_graphs):
         conformation_id = env.conformation_ids[i]
-        result[conformation_id]["delta_initial_optimal_dft_energy"] = (
-            state.energy[i] - env.optimal_energy[i]
-        ).item()
+        delta = _delta_to_optimal(state, env, i)
+        if delta is not None:
+            result[conformation_id]["delta_initial_optimal_dft_energy"] = delta
         result[conformation_id]["delta_initial_final_surrogate_energy"] = 0
 
     # Calculate optimal RDKit energy deltas if using RDKit oracle
@@ -125,9 +140,9 @@ def evaluate_during_training(
                 conformation_id = env.conformation_ids[i]
 
                 # Calculate new optimal delta energies
-                result[conformation_id]["delta_initial_optimal_dft_energy"] = (
-                    state.energy[i] - env.optimal_energy[i]
-                ).item()
+                delta = _delta_to_optimal(state, env, i)
+                if delta is not None:
+                    result[conformation_id]["delta_initial_optimal_dft_energy"] = delta
                 result[conformation_id]["delta_initial_final_surrogate_energy"] = 0
 
                 # Calculate RDKit energies if applicable
@@ -162,13 +177,19 @@ def evaluate_during_training(
                 if energies[i] is None:
                     continue
                 # Handle unsuccessful optimizations (energy increased instead of decreased)
+                # None when the dataset carries no optimal_energy; the metrics
+                # that divide by it are then undefined and simply not reported.
+                delta_to_optimal = result[conformation_id].get(
+                    "delta_initial_optimal_dft_energy"
+                )
                 if energies[i] > initial_energies[i]:
                     result[conformation_id]["optimization_diverged"] = True
                     result[conformation_id]["delta_initial_final_dft_energy"] = 0.0
-                    result[conformation_id]["dft_pct_of_minimized_energy"] = 0.0
-                    result[conformation_id]["delta_final_optimal_dft_energy"] = result[
-                        conformation_id
-                    ]["delta_initial_optimal_dft_energy"]
+                    if delta_to_optimal is not None:
+                        result[conformation_id]["dft_pct_of_minimized_energy"] = 0.0
+                        result[conformation_id]["delta_final_optimal_dft_energy"] = (
+                            delta_to_optimal
+                        )
                     if isinstance(surrogate_oracle, RdkitOracle):
                         result[conformation_id]["rdkit_pct_of_minimized_energy"] = 0.0
                 else:
@@ -176,15 +197,16 @@ def evaluate_during_training(
                     result[conformation_id]["delta_initial_final_dft_energy"] = (
                         initial_energies[i] - energies[i]
                     )
-                    result[conformation_id]["dft_pct_of_minimized_energy"] = (
-                        result[conformation_id]["delta_initial_final_dft_energy"]
-                        / result[conformation_id]["delta_initial_optimal_dft_energy"]
-                    ) * 100
-                    # The difference between the optimal energy and the final energy
-                    result[conformation_id]["delta_final_optimal_dft_energy"] = (
-                        result[conformation_id]["delta_initial_optimal_dft_energy"]
-                        - result[conformation_id]["delta_initial_final_dft_energy"]
-                    )
+                    if delta_to_optimal is not None:
+                        result[conformation_id]["dft_pct_of_minimized_energy"] = (
+                            result[conformation_id]["delta_initial_final_dft_energy"]
+                            / delta_to_optimal
+                        ) * 100
+                        # The difference between the optimal energy and the final energy
+                        result[conformation_id]["delta_final_optimal_dft_energy"] = (
+                            delta_to_optimal
+                            - result[conformation_id]["delta_initial_final_dft_energy"]
+                        )
                     # if isinstance(surrogate_oracle, RdkitOracle):
                     #     result[conformation_id]["rdkit_pct_of_minimized_energy"] = (
                     #         result[conformation_id][
@@ -216,22 +238,19 @@ def evaluate_during_training(
         float(len(unsuccessful_ids)) / n_evaluated * 100 if n_evaluated else 0.0
     )
 
-    # Count successful optimizations (where final
-    # energy is within 1kcal/mol of the optimal energy)
-    final_results["eval/pct_successes"] = (
-        float(
-            sum(
-                [
-                    v["delta_final_optimal_dft_energy"] < KCAL2HARTREE
-                    for v in result.values()
-                ]
+    # Count successful optimizations (where final energy is within 1 kcal/mol of
+    # the optimal energy). Only defined when the dataset supplies an optimal
+    # energy -- and note the threshold is in Hartree, so this metric belongs to
+    # the molecular pipeline.
+    with_optimal = [v for v in result.values() if "delta_final_optimal_dft_energy" in v]
+    if with_optimal:
+        final_results["eval/pct_successes"] = (
+            float(
+                sum(v["delta_final_optimal_dft_energy"] < KCAL2HARTREE for v in with_optimal)
             )
+            / len(with_optimal)
+            * 100
         )
-        / n_evaluated
-        * 100
-        if n_evaluated
-        else 0.0
-    )
 
     # Get all metric keys from the first item (all results should have the same keys).
     # Skip aggregation entirely when no conformation produced a valid DFT result

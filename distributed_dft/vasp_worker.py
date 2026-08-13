@@ -26,11 +26,17 @@ from distributed_dft.utils import str_to_bool
 # previous default pointed one level too deep and no POTCAR would be found.
 VASP_POTENTIALS_DIR = os.environ.get("VASP_PP_PATH", "/home/workspace")
 
-# Brillouin-zone sampling density in A^-1. Without it ASE writes a 1x1x1
-# KPOINTS, which is meaningless for a periodic solid: on the 2-atom Si
-# primitive cell that alone moves the total energy by ~17 eV (+6.56 eV instead
-# of -10.84 eV). Match this to whatever produced the training labels.
-VASP_KSPACING = float(os.environ.get("VASP_KSPACING", "0.22"))
+# Materials Project settings, because MPTrj -- the training data -- came from MP
+# relaxations. Labels produced at a different level of theory are not comparable
+# with the ones the model was pretrained on.
+#
+# MP specifies k-points as reciprocal_density=64 rather than a KSPACING; running
+# MPRelaxSet over MPTrj cells gives an equivalent KSPACING of 0.28-0.30 A^-1
+# (e.g. 5x5x5 for a 4-atom cell, 4x4x2 for an 18-atom one). Without any setting
+# ASE writes a 1x1x1 KPOINTS, which is meaningless for a solid: on the 2-atom Si
+# primitive cell that alone is worth ~17 eV.
+VASP_ENCUT = float(os.environ.get("VASP_ENCUT", "520.0"))
+VASP_KSPACING = float(os.environ.get("VASP_KSPACING", "0.30"))
 
 VASP_FLAGS = {
     "ibrion": -1,
@@ -39,10 +45,7 @@ VASP_FLAGS = {
     "isym": 0,
     "lreal": "Auto",
     "symprec": 1e-10,
-    # NOTE: MPTrj/Materials Project labels were produced at ENCUT 520. 900 is
-    # far more expensive and, more importantly, not the same level of theory as
-    # the training data.
-    "encut": 900.0,
+    "encut": VASP_ENCUT,
     # Force labels drive the GOLF optimizer, so converge tighter than the
     # 1e-3 used for plain energy screening.
     "ediff": 1e-5,
@@ -58,6 +61,16 @@ VASP_FLAGS = {
     "prec": "Accurate",
     "kspacing": VASP_KSPACING,
     "kgamma": True,
+    # Without ISMEAR/SIGMA, ASE leaves VASP's default (ISMEAR=1, SIGMA=0.2),
+    # a poor fit for the arbitrary mix of metals, insulators and f-electron
+    # systems in MPTrj. Gaussian smearing is the robust general choice.
+    #
+    # NOTE: MPRelaxSet itself uses ISMEAR=-5 (tetrahedron). That would be the
+    # fully faithful setting, but tetrahedron fails outright when a cell yields
+    # fewer than 4 k-points, so it is not safe as a blanket default here. This
+    # is a residual difference from the level of theory behind the labels.
+    "ismear": int(os.environ.get("VASP_ISMEAR", "0")),
+    "sigma": float(os.environ.get("VASP_SIGMA", "0.05")),
     # Charge/wavefunction dumps are large and nothing downstream reads them.
     "laechg": False,
     "lwave": False,
@@ -100,6 +113,26 @@ def pyg_data2ase_atoms(pyg_data):
     return Atoms(numbers=atomic_numbers, positions=coordinates, cell=cell, pbc=pbc)
 
 
+def scf_converged(outcar_path: str) -> bool:
+    """Did the electronic loop reach EDIFF?
+
+    VASP announces one of two things when it leaves the electronic loop:
+    "aborting loop because EDIFF is reached" (converged) or "aborting loop EDIFF
+    was not reached (unconverged)". Reading the energy without checking is how
+    unconverged numbers get silently used as labels -- hard systems (f-electron
+    elements especially) routinely exhaust NELM.
+    """
+    try:
+        with open(outcar_path, "r", errors="ignore") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+
+    if "EDIFF was not reached (unconverged)" in text:
+        return False
+    return "aborting loop because EDIFF is reached" in text
+
+
 def run_vasp(work_path, num_threads, task):
     conformation_id, step, pyg_data = task
     calc = Vasp(directory=work_path, **VASP_FLAGS)
@@ -119,7 +152,19 @@ def run_vasp(work_path, num_threads, task):
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        atoms_calc = read(os.path.join(work_path, "OUTCAR"))
+        outcar = os.path.join(work_path, "OUTCAR")
+        if not scf_converged(outcar):
+            # VASP still writes an energy after exhausting NELM. Returning it
+            # would put an unconverged number into the replay buffer as ground
+            # truth, which is worse than returning nothing: DFTOracle drops
+            # None results, but it trusts anything else.
+            print(
+                f"SCF did not converge for conformation {conformation_id} "
+                f"(step={step}); discarding.",
+                flush=True,
+            )
+            return conformation_id, step, None, None
+        atoms_calc = read(outcar)
     except Exception:
         return conformation_id, step, None, None
 

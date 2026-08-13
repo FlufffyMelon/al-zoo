@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -137,7 +138,6 @@ class EquiformerV3MVE(EquiformerV3_OC):
 
         return energy_variance, force_variance
 
-    @torch.enable_grad()
     def predict(self, data) -> dict:
         """Full output dict, including stress when the model regresses it.
 
@@ -146,9 +146,19 @@ class EquiformerV3MVE(EquiformerV3_OC):
         cell relaxation, where FrechetCellFilter differentiates against the cell
         -- should call this instead.
 
-        @torch.enable_grad() so gradient-based forces survive a no_grad() caller
-        (same reason as DimeNetPlusPlusMVE).
+        Grad is forced on only when forces come from autograd, which needs it
+        even under a no_grad() caller. With a direct force head it must NOT be
+        forced: the rollout policy deliberately runs the actor inside
+        torch.no_grad(), and overriding that builds a full activation graph for
+        every L-BFGS step of every structure, which exhausts an 80 GB card.
+        nullcontext leaves the caller's mode alone, so training (grad enabled
+        ambiently) is unaffected.
         """
+        grad_ctx = nullcontext() if self.direct_prediction else torch.enable_grad()
+        with grad_ctx:
+            return self._predict(data)
+
+    def _predict(self, data) -> dict:
         data = self._prepare_inputs(data)
         outputs = dict(super().forward(data))
 

@@ -12,6 +12,15 @@ def init_edge_rot_mat(edge_distance_vec, use_rotation_mask=False):
     edge_vec_0 = edge_distance_vec
     edge_vec_0_distance = torch.sqrt(torch.sum(edge_vec_0**2, dim=1))
 
+    # LOCAL CHANGE (not upstream): tolerate a graph with no edges. torch.min on
+    # an empty tensor raises, which killed the whole GOLF run whenever an L-BFGS
+    # trajectory pushed a structure apart until nothing was inside the cutoff.
+    # No MPTrj structure is edgeless to begin with (checked: 0 of 400 at 6 A),
+    # so this only happens to already-diverged geometries -- which the pipeline
+    # should mark as diverged, not crash on.
+    if edge_vec_0_distance.numel() == 0:
+        return edge_vec_0.new_zeros((0, 3, 3))
+
     # Make sure the atoms are far enough apart
     #assert torch.min(edge_vec_0_distance) < 0.0001
     if torch.min(edge_vec_0_distance) < 0.0001:
