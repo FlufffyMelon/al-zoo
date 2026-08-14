@@ -113,6 +113,28 @@ def pyg_data2ase_atoms(pyg_data):
     return Atoms(numbers=atomic_numbers, positions=coordinates, cell=cell, pbc=pbc)
 
 
+def read_ase_resort(work_path: str):
+    """Permutation mapping VASP's atom order back to the caller's.
+
+    ASE's Vasp calculator sorts atoms by atomic number when it writes POSCAR and
+    records the mapping in ase-sort.dat. Reading OUTCAR directly returns arrays
+    in that sorted order, so per-atom quantities have to be permuted back or
+    every force ends up on the wrong atom. This is not a rare edge case: 331 of
+    400 MPTrj structures are reordered, because their species are grouped but
+    not in ascending-Z order.
+
+    Returns None when there is no sort file (nothing was reordered).
+    """
+    sort_path = os.path.join(work_path, "ase-sort.dat")
+    if not os.path.exists(sort_path):
+        return None
+    # Two columns, "sort resort"; the second maps VASP order -> input order.
+    data = np.loadtxt(sort_path, dtype=int, ndmin=2)
+    if data.size == 0:
+        return None
+    return data[:, 1]
+
+
 def scf_converged(outcar_path: str) -> bool:
     """Did the electronic loop reach EDIFF?
 
@@ -165,6 +187,7 @@ def run_vasp(work_path, num_threads, task):
             )
             return conformation_id, step, None, None
         atoms_calc = read(outcar)
+        resort = read_ase_resort(work_path)
     except Exception:
         return conformation_id, step, None, None
 
@@ -175,6 +198,10 @@ def run_vasp(work_path, num_threads, task):
     # units come from whichever oracle a config selects.
     energy_ev = atoms_calc.get_potential_energy()
     forces_ev_per_ang = atoms_calc.get_forces()
+    if resort is not None:
+        # Back to the caller's atom order. Energy is order-independent; forces
+        # are not.
+        forces_ev_per_ang = forces_ev_per_ang[resort]
     return conformation_id, step, energy_ev, forces_ev_per_ang
 
 
