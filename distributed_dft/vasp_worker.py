@@ -52,6 +52,72 @@ _TRANSITION_METALS = frozenset(
 )
 
 
+# Hubbard U, exactly as MPRelaxSet applies it: only to these transition metals,
+# and only when the structure also contains an O or F anion. Values in eV.
+MP_LDAU_U = {
+    "Co": 3.32,
+    "Cr": 3.70,
+    "Fe": 5.30,
+    "Mn": 3.90,
+    "Mo": 4.38,
+    "Ni": 6.20,
+    "V": 3.25,
+    "W": 6.20,
+}
+MP_LDAU_ANIONS = frozenset({"O", "F"})
+
+# LMAXMIX has to cover the highest angular momentum being mixed, or the charge
+# density converges poorly for d/f systems. MP uses 4 for d, 6 for f.
+_D_BLOCK = frozenset(
+    list(range(21, 31)) + list(range(39, 49)) + list(range(72, 81))
+)
+_F_BLOCK = frozenset(list(range(57, 72)) + list(range(89, 104)))
+
+VASP_LDAU = str(os.environ.get("VASP_LDAU", "1")).lower() not in ("0", "false", "no")
+
+
+def mp_ldau_settings(atoms) -> dict:
+    """MP's +U for transition-metal oxides and fluorides.
+
+    MPTrj energies for these systems include the Hubbard correction, so an
+    oracle without it answers a different question -- by several eV for an
+    oxide, far more than the ISPIN difference.
+
+    Returned via ASE's ``ldau_luj`` mapping rather than raw LDAUU/LDAUJ/LDAUL
+    arrays: those are positional and must line up with the species order in
+    POSCAR/POTCAR, which is exactly the kind of thing that goes wrong silently.
+    ASE builds them from the species names itself.
+    """
+    symbols = set(atoms.get_chemical_symbols())
+    numbers = set(atoms.get_atomic_numbers().tolist())
+
+    settings = {}
+    if numbers & _F_BLOCK:
+        settings["lmaxmix"] = 6
+    elif numbers & _D_BLOCK:
+        settings["lmaxmix"] = 4
+
+    if not (symbols & MP_LDAU_ANIONS) or not (symbols & set(MP_LDAU_U)):
+        return settings
+
+    settings.update(
+        ldau=True,
+        ldautype=2,
+        ldauprint=1,
+        ldau_luj={
+            s: (
+                {"L": 2, "U": MP_LDAU_U[s], "J": 0.0}
+                if s in MP_LDAU_U
+                # L=-1 means "no on-site term"; with U=0 this matches MP's
+                # LDAUL=0 entries in effect.
+                else {"L": -1, "U": 0.0, "J": 0.0}
+            )
+            for s in symbols
+        },
+    )
+    return settings
+
+
 def initial_magmoms(atoms):
     """MP-style starting moments, per atom.
 
@@ -188,6 +254,8 @@ def run_vasp(work_path, num_threads, task):
         # Per-structure, so it cannot live in the module-level flag dict.
         flags["ispin"] = 2
         flags["magmom"] = initial_magmoms(atoms)
+    if VASP_LDAU:
+        flags.update(mp_ldau_settings(atoms))
 
     calc = Vasp(directory=work_path, **flags)
     calc.write_input(atoms)
