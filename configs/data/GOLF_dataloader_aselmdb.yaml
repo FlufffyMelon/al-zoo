@@ -15,6 +15,10 @@ train_dataset:
     _target_: GOLF.data.ReplayBuffer
     max_total_conformations: ${max_total_conformations}
     filter_forces_by_norm: true
+    # eV/Angstrom. The default (1.0) is the molecular pipeline's Hartree/A
+    # value; the same physical cut is 27.211386x larger in eV, and leaving it
+    # at 1.0 rejects every conformation the AL loop collects.
+    force_norm_threshold: 27.211386
     rank: ${to_int:${oc.env:RANK}}
   batch_size: ${batch_size}
   rank: ${to_int:${oc.env:RANK}}

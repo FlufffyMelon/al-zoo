@@ -28,10 +28,17 @@ class ReplayBuffer:
         max_total_conformations: int,
         filter_forces_by_norm: bool,
         rank: int,
+        force_norm_threshold: float = NORM_THRESHOLD,
     ):
         self.max_total_conformations = max_total_conformations
         self.filter_forces_by_norm = filter_forces_by_norm
         self.rank = rank
+        # Dimensional: the default 1.0 is Hartree/Angstrom, from the molecular
+        # pipeline. The materials pipeline works in eV/Angstrom, where the same
+        # physical cut is ~27x larger; leaving it at 1.0 there rejects every
+        # conformation the active-learning loop collects and the buffer stays
+        # empty.
+        self.force_norm_threshold = force_norm_threshold
 
         self.ptr = 0
         self.size = 0
@@ -56,7 +63,20 @@ class ReplayBuffer:
                 force_norms = torch.tensor(
                     [torch.linalg.norm(data.forces) for data in states]
                 )
-                indices = torch.where(force_norms < NORM_THRESHOLD)[0].tolist()
+                indices = torch.where(force_norms < self.force_norm_threshold)[
+                    0
+                ].tolist()
+                if states and not indices:
+                    # Silently dropping the whole batch shows up much later as
+                    # "Cannot sample from empty buffer", with nothing pointing
+                    # back to here.
+                    print(
+                        f"ReplayBuffer: all {len(states)} conformations rejected by "
+                        f"force_norm_threshold={self.force_norm_threshold} "
+                        f"(norms {force_norms.min():.3f}..{force_norms.max():.3f}). "
+                        "Check that the threshold matches the pipeline's force units.",
+                        flush=True,
+                    )
             else:
                 indices = list(range(len(states)))
 
