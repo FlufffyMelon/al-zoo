@@ -38,6 +38,30 @@ VASP_POTENTIALS_DIR = os.environ.get("VASP_PP_PATH", "/home/workspace")
 VASP_ENCUT = float(os.environ.get("VASP_ENCUT", "520.0"))
 VASP_KSPACING = float(os.environ.get("VASP_KSPACING", "0.30"))
 
+# Spin polarisation. MP runs ISPIN=2 with initial moments, so MPTrj labels are
+# spin-polarised; computing at ISPIN=1 does not merely converge differently, it
+# answers a different question. Measured on structures from this dataset:
+# HfMg6Mn came out 1.18 eV lower at ISPIN=2 (0.15 eV/atom) with max force 0.061
+# vs 0.394 eV/A -- a six-fold difference in the quantity being learned.
+# Set VASP_ISPIN=1 to go back to non-polarised.
+VASP_ISPIN = int(os.environ.get("VASP_ISPIN", "2"))
+
+# MP's initial guess: 5 on transition metals, 0.6 on everything else.
+_TRANSITION_METALS = frozenset(
+    list(range(21, 31)) + list(range(39, 49)) + list(range(72, 81))
+)
+
+
+def initial_magmoms(atoms):
+    """MP-style starting moments, per atom.
+
+    The starting guess matters: without one, a spin-polarised run tends to
+    collapse to the non-magnetic solution and reproduces the ISPIN=1 answer.
+    """
+    return [
+        5.0 if z in _TRANSITION_METALS else 0.6 for z in atoms.get_atomic_numbers()
+    ]
+
 VASP_FLAGS = {
     "ibrion": -1,
     "nsw": 0,
@@ -157,8 +181,15 @@ def scf_converged(outcar_path: str) -> bool:
 
 def run_vasp(work_path, num_threads, task):
     conformation_id, step, pyg_data = task
-    calc = Vasp(directory=work_path, **VASP_FLAGS)
     atoms = pyg_data2ase_atoms(pyg_data)
+
+    flags = dict(VASP_FLAGS)
+    if VASP_ISPIN == 2:
+        # Per-structure, so it cannot live in the module-level flag dict.
+        flags["ispin"] = 2
+        flags["magmom"] = initial_magmoms(atoms)
+
+    calc = Vasp(directory=work_path, **flags)
     calc.write_input(atoms)
 
     vasp_bin = os.environ.get("VASP_BIN", "/tmp/vasp.6.4.0/bin/vasp_std")
