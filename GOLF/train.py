@@ -21,21 +21,26 @@ from GOLF.utils import load_checkpoint_with_remapping
 from GOLF.utils.schedulers import is_resettable_scheduler, is_resettable_scheduler_class
 
 
-def _find_direct_prediction(module) -> Optional[bool]:
-    """Locate ``direct_prediction`` on the potential inside the actor wrappers."""
+def _find_model_flag(module, name: str) -> Optional[bool]:
+    """Locate a boolean flag on the potential inside the actor wrappers."""
     seen, stack = set(), [module]
     while stack:
         current = stack.pop()
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if hasattr(current, "direct_prediction"):
-            return bool(current.direct_prediction)
+        if hasattr(current, name):
+            return bool(getattr(current, name))
         for attr in ("module", "nnp"):
             child = getattr(current, attr, None)
             if isinstance(child, nn.Module):
                 stack.append(child)
     return None
+
+
+def _find_direct_prediction(module) -> Optional[bool]:
+    """Locate ``direct_prediction`` on the potential inside the actor wrappers."""
+    return _find_model_flag(module, "direct_prediction")
 
 
 def _require_direct_forces(nnp: nn.Module, amp_dtype: str) -> None:
@@ -88,6 +93,8 @@ class GOLFTrainer:
         grad_accumulation_steps: int = 1,
         use_amp: bool = False,
         amp_dtype: str = "float16",
+        stress_loss: Optional[torch.nn.Module] = None,
+        stress_loss_coef: float = 0.0,
     ) -> None:
         """
         Args:
@@ -113,6 +120,12 @@ class GOLFTrainer:
                 directly (``direct_prediction=True``); see _require_direct_forces.
             amp_dtype (str): "float16" (needs the scaler) or "bfloat16" (wider
                 range, no scaling needed, but slower on pre-Ampere hardware).
+            stress_loss (torch.nn.Module, optional): Stress loss function. None
+                (the default) trains on energy and forces only, which is what
+                every molecular config does. Setting it requires a model built
+                with ``regress_stress=True`` and a dataset that carries a
+                ``stress`` field; both are checked on the first batch.
+            stress_loss_coef (float): Coefficient for the stress loss.
         """
         self.local_rank = int(os.environ["LOCAL_RANK"])
         self.world_size = dist.get_world_size()
@@ -180,8 +193,18 @@ class GOLFTrainer:
 
         self.energy_loss = energy_loss
         self.force_loss = force_loss
+        self.stress_loss = stress_loss
         self.energy_loss_coef = energy_loss_coef
         self.force_loss_coef = force_loss_coef
+        self.stress_loss_coef = stress_loss_coef
+        if self.stress_loss is not None and not _find_model_flag(
+            nnp, "regress_stress"
+        ):
+            raise ValueError(
+                "a stress_loss was configured but the model does not regress "
+                "stress. Set model.regress_stress=true, or drop "
+                "trainer.stress_loss."
+            )
         self.batch_size = batch_size
         self.clip_value = clip_value
         self.total_it = 0
@@ -336,6 +359,16 @@ class GOLFTrainer:
                 + self.energy_loss_coef * energy_loss_value
             )
 
+            stress_loss_value = None
+            if self.stress_loss is not None:
+                predicted_stress = self._require_stress(output, batch)
+                stress_loss_value = self.stress_loss(
+                    predicted_stress,
+                    batch.stress.view(predicted_stress.shape),
+                    batch.batch,
+                )
+                total_loss = total_loss + self.stress_loss_coef * stress_loss_value
+
         # Backprop. Scale so the accumulated gradient equals the mean over the
         # whole effective batch rather than its sum. zero_grad happens after the
         # optimizer step, not here, so gradients survive across the group.
@@ -346,7 +379,31 @@ class GOLFTrainer:
         # logging and the cross-rank reduction are not done in fp16.
         metrics["_energy_loss"] = energy_loss_value.float()
         metrics["_force_loss"] = force_loss_value.float()
+        if stress_loss_value is not None:
+            metrics["_stress_loss"] = stress_loss_value.float()
         return metrics, output, total_loss.float()
+
+    @staticmethod
+    def _require_stress(output: Dict, batch: Batch) -> torch.Tensor:
+        """The predicted stress, with the two ways it can be missing named.
+
+        Both failures are otherwise a bare KeyError/AttributeError from inside
+        the loss, minutes into a run.
+        """
+        predicted_stress = output.get("stress")
+        if predicted_stress is None:
+            raise ValueError(
+                "a stress_loss was configured but the model returned no "
+                "stress. The model needs regress_stress=True and an actor that "
+                "passes it through (GOLF.GOLF_actor.ActorMVE does)."
+            )
+        if getattr(batch, "stress", None) is None:
+            raise ValueError(
+                "a stress_loss was configured but the batch carries no stress "
+                "labels. The dataset must be one that stores them (MPTrj does; "
+                "see GOLF.data.AseLmdbDataset)."
+            )
+        return predicted_stress
 
     def _reduce_and_log(
         self,
@@ -360,19 +417,29 @@ class GOLFTrainer:
         predicted_forces = output["forces"]
         energy_loss_value = metrics.pop("_energy_loss")
         force_loss_value = metrics.pop("_force_loss")
+        stress_loss_value = metrics.pop("_stress_loss", None)
 
         # Distributed metric reduction
         with torch.no_grad():
             energy_mae_value = l1_loss(predicted_energy, batch.energy, reduction="mean")
             force_mae_value = l1_loss(predicted_forces, batch.forces, reduction="mean")
-            for t in [
+            reduced = [
                 total_loss,
                 energy_loss_value,
                 force_loss_value,
                 grad_norm,
                 energy_mae_value,
                 force_mae_value,
-            ]:
+            ]
+            if stress_loss_value is not None:
+                predicted_stress = output["stress"]
+                stress_mae_value = l1_loss(
+                    predicted_stress,
+                    batch.stress.view(predicted_stress.shape),
+                    reduction="mean",
+                )
+                reduced += [stress_loss_value, stress_mae_value]
+            for t in reduced:
                 dist.all_reduce(t, op=dist.ReduceOp.SUM)
 
             # Reduce energy and forces variance
@@ -406,6 +473,11 @@ class GOLFTrainer:
         metrics["train/energy_loss_MAE"] = energy_mae_value.item() / self.world_size
         metrics["train/force_loss"] = force_loss_value.item() / self.world_size
         metrics["train/force_loss_MAE"] = force_mae_value.item() / self.world_size
+        if stress_loss_value is not None:
+            metrics["train/stress_loss"] = stress_loss_value.item() / self.world_size
+            metrics["train/stress_loss_MAE"] = (
+                stress_mae_value.item() / self.world_size
+            )
         metrics["grad_norm"] = grad_norm.item() / self.world_size
         metrics["lr"] = self.optimizer.param_groups[0]["lr"]
         if self.scaler.is_enabled():
@@ -445,8 +517,10 @@ class GOLFTrainer:
         total_loss_sum = torch.zeros(1, device=self.local_rank)
         energy_loss_sum = torch.zeros(1, device=self.local_rank)
         force_loss_sum = torch.zeros(1, device=self.local_rank)
+        stress_loss_sum = torch.zeros(1, device=self.local_rank)
         energy_mae_sum = torch.zeros(1, device=self.local_rank)
         force_mae_sum = torch.zeros(1, device=self.local_rank)
+        stress_mae_sum = torch.zeros(1, device=self.local_rank)
         energy_variance_sum = torch.zeros(1, device=self.local_rank)
         forces_variance_sum = torch.zeros(1, device=self.local_rank)
         # Deep Evidential accumulators
@@ -513,6 +587,21 @@ class GOLFTrainer:
                     + self.energy_loss_coef * energy_loss
                 )
 
+                if self.stress_loss is not None:
+                    predicted_stress = self._require_stress(output, batch)
+                    target_stress = batch.stress.view(predicted_stress.shape)
+                    # Per-structure like the energy loss, so the running sum is
+                    # normalised by the molecule count below.
+                    stress_loss = (
+                        self.stress_loss(predicted_stress, target_stress, batch.batch)
+                        * batch_size
+                    )
+                    total_loss = total_loss + self.stress_loss_coef * stress_loss
+                    stress_loss_sum += stress_loss
+                    stress_mae_sum += l1_loss(
+                        predicted_stress, target_stress, reduction="sum"
+                    ) / predicted_stress.shape[-1]
+
                 # Accumulate into global sums
                 total_loss_sum += total_loss
                 energy_loss_sum += energy_loss
@@ -566,8 +655,10 @@ class GOLFTrainer:
             total_loss_sum,
             energy_loss_sum,
             force_loss_sum,
+            stress_loss_sum,
             energy_mae_sum,
             force_mae_sum,
+            stress_mae_sum,
             total_molecule_count,
             total_atom_count,
         ]:
@@ -638,6 +729,14 @@ class GOLFTrainer:
                 "eval/force_mae": avg_force_mae,
             }
         )
+
+        if self.stress_loss is not None:
+            metrics.update(
+                {
+                    "eval/stress_loss": stress_loss_sum.item() / total_molecule_count,
+                    "eval/stress_mae": stress_mae_sum.item() / total_molecule_count,
+                }
+            )
 
         # Log Deep Evidential parameters if they exist
         if has_evidential:

@@ -49,6 +49,7 @@ def main() -> int:
         for config_name in (
             "train_GOLF_equiformer_v3_mve",
             "train_baseline_equiformer_v3_mve",
+            "train_baseline_equiformer_v3_mve_stress",
         ):
             print(f"\n=== {config_name} ===")
             # return_hydra_config + set_config so ${hydra:runtime.cwd} resolves;
@@ -67,9 +68,16 @@ def main() -> int:
             OmegaConf.to_container(resolved, resolve=True)
             print("PASS  composes and all interpolations resolve")
 
+            stress_run = config_name.endswith("_stress")
+
             assert cfg.actor._target_ == "GOLF.GOLF_actor.ActorMVE", cfg.actor._target_
             assert cfg.model._target_ == "GOLF.models.EquiformerV3MVE", cfg.model._target_
-            assert cfg.model.direct_prediction is False, "expected gradient forces"
+            # The stress config is direct on purpose: `stress_block` only exists
+            # in that mode, and it is the head the checkpoint has to carry.
+            assert cfg.model.direct_prediction is stress_run, (
+                f"direct_prediction={cfg.model.direct_prediction} for {config_name}"
+            )
+            assert cfg.model.regress_stress is stress_run, cfg.model.regress_stress
             assert cfg.model.use_pbc is True
             assert cfg.model.return_force_variance is True
             assert cfg.model.avg_num_nodes == 1
@@ -88,7 +96,39 @@ def main() -> int:
             train_ds = instantiate(cfg.data.train_dataset)
             print(f"PASS  train_dataset: {type(train_ds).__name__}")
 
-            if config_name == "train_baseline_equiformer_v3_mve":
+            if stress_run:
+                # The stress term is only legal against a model that regresses
+                # stress; GOLFTrainer refuses the combination, so a config that
+                # sets one without the other fails minutes into a run.
+                assert (
+                    cfg.trainer.stress_loss.loss._target_
+                    == "GOLF.models.losses.MSELoss"
+                ), cfg.trainer.stress_loss
+                assert cfg.trainer.stress_loss_coef > 0, cfg.trainer.stress_loss_coef
+                # AMP is legal here (direct forces) but must not be on by
+                # default: this run is meant to be comparable with the
+                # stress-free baseline, which trains in fp32.
+                assert cfg.use_amp is False, cfg.use_amp
+                # Inherited from equiformer_v3_mve.yaml rather than copied; a
+                # value that drifts would only surface as a shape mismatch when
+                # the checkpoint reaches the GOLF stage.
+                base = compose(config_name="train_baseline_equiformer_v3_mve",
+                               overrides=overrides)
+                shared = {
+                    k: v for k, v in base.model.items()
+                    if k not in ("regress_stress", "direct_prediction")
+                }
+                for key, value in shared.items():
+                    assert cfg.model[key] == value, (
+                        f"model.{key} drifted from the stress-free config: "
+                        f"{cfg.model[key]} != {value}"
+                    )
+                print(
+                    f"PASS  stress loss wired (coef {cfg.trainer.stress_loss_coef:g}), "
+                    f"{len(shared)} architecture keys inherited unchanged"
+                )
+
+            if config_name.startswith("train_baseline"):
                 # train_baseline builds the scheduler with onecycle_* only; a
                 # resettable scheduler would assert here.
                 sched = cfg.trainer.lr_scheduler._target_

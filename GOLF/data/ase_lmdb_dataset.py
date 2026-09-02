@@ -6,7 +6,9 @@ comfortably in memory, and the eval loop only makes a single pass.
 
 Emits the same fields as the molecular path (``z``, ``pos``, ``id``, ``energy``,
 ``forces``) plus ``cell`` and ``pbc``, with ``cell`` shaped [1, 3, 3] so PyG
-batching yields [batch_size, 3, 3].
+batching yields [batch_size, 3, 3]. When the database also stores a stress
+tensor -- MPTrj does -- it is emitted as ``stress``, shaped [1, 9] so batching
+yields [batch_size, 9], which is the shape EquiformerV3 predicts.
 """
 
 import os
@@ -28,6 +30,7 @@ class AseLmdbDataset(Dataset):
         force_scale: float = 1.0,
         transform: Optional[Callable] = None,
         element_references=None,
+        load_stress: Optional[bool] = None,
     ) -> None:
         self.db_path = db_path
         self.energy_scale = energy_scale
@@ -43,7 +46,23 @@ class AseLmdbDataset(Dataset):
         # and immediately drop the handles again.
         probe = self._open()
         self._length = len(probe)
+        # Stress is optional: only the materials databases carry it, and only a
+        # stress-regressing model has any use for it. Auto-detected from the
+        # first row rather than configured, so that a database either yields the
+        # field for every sample or for none -- a mix would not collate.
+        self.load_stress = (
+            self._probe_stress(probe) if load_stress is None else bool(load_stress)
+        )
         self._release(probe)
+
+    @staticmethod
+    def _probe_stress(dataset) -> bool:
+        """Whether the database stores a stress tensor, judged by its first row."""
+        try:
+            dataset.get_atoms(0).get_stress(voigt=False)
+        except Exception:  # noqa: BLE001 - absent stress raises several types
+            return False
+        return True
 
     def _open(self):
         from fairchem.core.datasets import AseDBDataset
@@ -115,6 +134,25 @@ class AseLmdbDataset(Dataset):
 
         data.energy = torch.tensor([energy], dtype=torch.float)
         data.forces = torch.tensor(forces, dtype=torch.float)
+
+        if self.load_stress:
+            try:
+                # voigt=False: the model predicts the full 3x3, flattened.
+                # eV/Angstrom^3, and unscaled -- energy_scale/force_scale are
+                # the molecular path's unit conversions and neither applies to
+                # a stress, which is an energy density.
+                # reshape, not view: ASE builds the 3x3 from the Voigt form,
+                # which is not contiguous.
+                stress = np.asarray(
+                    atoms.get_stress(voigt=False), dtype=float
+                ).reshape(9)
+            except (RuntimeError, AttributeError) as err:
+                raise ValueError(
+                    f"Structure {idx} in {self.db_path} has no stress, but the "
+                    "first row of the database does. Pass load_stress=False to "
+                    "ignore stress entirely."
+                ) from err
+            data.stress = torch.tensor(stress, dtype=torch.float).view(1, 9)
 
         if self.transform is not None:
             data = self.transform(data)

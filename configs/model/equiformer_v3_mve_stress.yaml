@@ -1,0 +1,29 @@
+# EquiformerV3 MVE with a stress head.
+#
+# Every architecture hyperparameter is inherited from equiformer_v3_mve.yaml, so
+# the two stay in step: a checkpoint pretrained here has to load into the GOLF
+# stage, and a hyperparameter that drifts between the files would only surface
+# as a shape mismatch.
+defaults:
+  - equiformer_v3_mve
+  - _self_
+
+# Stress is what ASE's cell filters differentiate against, so without it the
+# model can relax positions but not the cell (GOLF/utils/ase_calculator.py
+# refuses outright). MPTrj carries stress labels, so it can be supervised --
+# see configs/trainer/equiformer_v3_mve_stress_pretrain_trainer.yaml.
+regress_stress: true
+
+# Direct, not gradient. The two modes produce different stresses:
+#   direct_prediction=true   a `stress_block` head, trained against the labels.
+#                            This is the mode that puts a stress head in the
+#                            checkpoint, and the mode the GOLF stage runs in.
+#   direct_prediction=false  stress = dE/de by autograd, no parameters. Also
+#                            valid, and a stress loss then shapes the energy
+#                            surface's strain response rather than a head --
+#                            but the saved checkpoint has no `stress_block`,
+#                            so a later direct-mode run is back to grafting one
+#                            (scripts/utils/merge_stress_block.py).
+# Override to false for the conservative variant, keeping `use_amp` off with
+# it: the trainer refuses AMP with gradient forces.
+direct_prediction: true

@@ -118,17 +118,33 @@ class ActorMVE(Actor):
         super().__init__(nnp, forces_norm_limit, device)
 
     def forward(self, batch, train=False):
-        energy, forces, energy_variance, force_variance = self.nnp(
-            batch.to(self.device)
-        )
+        batch = batch.to(self.device)
+        # A stress-regressing model has a fifth output, which does not fit the
+        # 4-tuple `forward` contract this actor was written around. Read the
+        # dict `predict` returns instead -- it is what `forward` wraps anyway --
+        # so the stress reaches the trainer's stress loss and the ASE cell
+        # filters. Models without a stress keep the tuple path untouched.
+        stress = None
+        if getattr(self.nnp, "regress_stress", False) and hasattr(self.nnp, "predict"):
+            outputs = self.nnp.predict(batch)
+            energy = outputs["energy"]
+            forces = outputs["forces"]
+            energy_variance = outputs["energy_variance"]
+            force_variance = outputs["forces_variance"]
+            stress = outputs["stress"]
+        else:
+            energy, forces, energy_variance, force_variance = self.nnp(batch)
         self._save_last_output(energy, forces)
         if train:
-            return {
+            output = {
                 "forces": forces,
                 "energy": energy,
                 "energy_variance": energy_variance,
                 "forces_variance": force_variance,
             }
+            if stress is not None:
+                output["stress"] = stress
+            return output
         # See Actor.forward: detaching at inference is what stops the optimizer
         # from retaining a forward graph per step via pos.grad.
         forces = forces.detach()
@@ -137,12 +153,15 @@ class ActorMVE(Actor):
         force_variance = force_variance.detach()
         forces = self._limit_forces_norm(forces, get_atoms_indices_range(batch))
 
-        return {
+        output = {
             "forces": forces,
             "energy": energy,
             "energy_variance": energy_variance,
             "forces_variance": force_variance,
         }
+        if stress is not None:
+            output["stress"] = stress.detach()
+        return output
 
 
 class ActorDeepEvidential(Actor):

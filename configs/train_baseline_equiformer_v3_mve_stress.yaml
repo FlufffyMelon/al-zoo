@@ -1,0 +1,105 @@
+job_type: train_baseline
+
+# Supervised pretraining of the EquiformerV3 MVE model on MPTrj, energy +
+# forces + stress.
+#
+# The stress variant of train_baseline_equiformer_v3_mve.yaml. Same data, same
+# optimizer, same energy and force losses; the model gains a `stress_block` and
+# the trainer a stress term against MPTrj's own stress labels. One thing does
+# change beyond stress: forces come from a direct head here rather than from
+# autograd, because `stress_block` only exists in direct mode (see the model
+# config). So this is not a controlled comparison against the stress-free
+# baseline -- to isolate the stress term, run this config with
+# trainer.stress_loss_coef=0. Run with:
+#
+#   cd scripts/training
+#   ./run.sh 0,1,2,3 train_baseline_equiformer_v3_mve_stress.yaml
+#
+# To continue from the existing stress-free baseline rather than from scratch,
+# point load_baseline at its `full_cp_epoch_*_nnp`. The 10 `stress_block`
+# tensors are simply absent from that checkpoint and stay at their
+# initialisation (load_checkpoint_with_remapping loads non-strict and names
+# what it could not fill); everything else is warm-started. That is the same
+# head scripts/utils/merge_stress_block.py grafts from an upstream checkpoint,
+# except trained here rather than borrowed.
+#
+# run.sh launches torchrun; train_baseline requires a distributed process group
+# even on a single GPU, so it cannot be invoked as a plain `python run.py`.
+
+# Global parameters
+max_epochs_num: 10
+batch_size: 2
+eval_batch_size: 2
+
+# Gradient accumulation: effective batch = batch_size * num_gpus * this.
+# Upstream MPTrj trains at an effective batch of 256; at batch_size 2 on 4 GPUs,
+# 2 x 4 x 32 reproduces it. batch_size stays at 2 because 4+ OOMs in the
+# training update once large MPTrj cells are in play. Set to 1 to disable.
+grad_accumulation_steps: 32
+
+# Mixed precision. Legal here -- the model config sets direct_prediction=true,
+# and the trainer only refuses AMP with gradient forces -- but off by default so
+# the first stress run is read in plain fp32. Turn it on with use_amp=true for
+# the speedup; the stress term is safe under autocast, which keeps mse_loss in
+# fp32, and its labels (~1e-2 eV/Angstrom^3) are nowhere near fp16's floor.
+use_amp: false
+
+# eV/Angstrom (the molecular configs use the same number in Hartree/A, which
+# is ~272 eV/A and effectively no clamp). 10 eV/A is a real but rarely-binding
+# limit for MPTrj-scale forces.
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: GOLF-materials-equiformer-v3
+exp_name: baseline_equiformer_v3_mve_stress_mptrj
+
+# Dataloader paths.
+# MPTrj in fairchem AseDBDataset format (a directory of .aselmdb files). The
+# stress labels come from the same rows as the energies and forces; the dataset
+# picks them up on its own (AseLmdbDataset.load_stress). A database without
+# them would leave the batches with no `stress` field, and the trainer says so
+# on the first batch rather than training on nothing.
+db_path: ${hydra:runtime.cwd}/../../data/aselmdb_uncorrected_total_energy
+eval_db_path: ${hydra:runtime.cwd}/../../data/salex_30k
+log_dir: ${hydra:runtime.cwd}/../../results
+
+# Units: eV, eV/Angstrom and eV/Angstrom^3 throughout. MPTrj labels are native
+# VASP eV and vasp_worker.py returns eV, so nothing is rescaled. The stress
+# labels follow ASE's sign convention, the same one the model's dE/de produces
+# (checked against the pretrained baseline in scratchpad/check_stress_sign.py:
+# the two correlate positively, so no flip is needed).
+# (The molecular pipeline and its psi4 worker remain in Hartree.)
+
+# Subtract per-element reference energies before training. MPTrj total energies
+# are dominated by composition, so an unreferenced MSE mostly measures which
+# elements are present. `true` uses the coefficients bundled at
+# GOLF/data/references/; the GOLF stage and the VASP oracle must use the same
+# ones or the model ends up chasing a shifting energy target. References are
+# per-element constants and so do not touch the stress labels.
+element_references: true
+
+# Checkpoint parameters
+load_baseline: null
+load_trainer: null
+# `remap` is read by train_baseline whenever load_baseline/load_trainer is set;
+# it strips an `nnp.` prefix from checkpoint keys.
+remap: true
+full_checkpoint_freq: 1
+light_checkpoint_freq: 1
+
+defaults:
+  - _self_
+  - data: baseline_dataloader_aselmdb.yaml
+  - trainer: equiformer_v3_mve_stress_pretrain_trainer.yaml
+  - model: equiformer_v3_mve_stress.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

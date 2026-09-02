@@ -1,0 +1,55 @@
+# Supervised pretraining trainer with a stress term.
+#
+# Everything except the stress loss is inherited from
+# equiformer_v3_mve_pretrain_trainer.yaml (AdamW 5e-5, OneCycleLR, MSE energy,
+# NLL forces), so the energy/force recipe stays the one the non-stress baseline
+# was trained with and the two runs remain comparable.
+defaults:
+  - equiformer_v3_mve_pretrain_trainer
+  - _self_
+
+# MSE on the full 3x3 stress, flattened to 9, in eV/Angstrom^3 -- the units the
+# aselmdb stores and the model predicts. Requires model.regress_stress=true;
+# GOLFTrainer refuses to build otherwise rather than silently ignore the loss.
+stress_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.MSELoss
+  reduction: "mean"
+
+# Why 1e4, when energy_loss_coef is 1.
+#
+# The two terms are MSEs of quantities whose scales differ by orders of
+# magnitude, so the coefficient is set from measurements, not from taste.
+# Measured with the full model warm-started from the stress-free baseline
+# (scratchpad/check_loss_balance.py, 32 MPTrj frames):
+#
+#   energy MSE            1.4e-01   -- what a trained backbone already achieves
+#   force NLL             -1.0e+00  (x0.01)
+#   stress MSE, at init   1.2e-02   -- a freshly initialised head, not the labels
+#   stress MSE, converged ~1e-06 to ~1e-05  (0.15 to 0.5 GPa MAE)
+#
+# The converged figure is the one that matters, because that is where the run
+# spends its time: at 1e4 the stress term settles between 7% and 70% of the
+# energy term, the usual weight for an auxiliary target. 1e5 lands at 70%-700%,
+# i.e. stress outranks energy, and 1e3 makes it negligible.
+#
+# Confirmed on 1400 real steps (batch 2, accum 2, 1 GPU, warm-started) against
+# the same config with this coefficient set to 0:
+#
+#                        stress MAE        energy MAE      grad_norm
+#     coef 1e4      0.040 -> 0.0067      0.21 -> 0.27    5824 -> 658
+#     coef 0        0.046 -> 0.062       0.21 -> 0.285     81 -> 125
+#
+# So the term is what trains the head -- without it the stress error *grows*, as
+# the head drifts with the trunk -- and it costs energy and forces nothing
+# measurable. What it does cost is gradient norm: the run spends its early steps
+# above clip_value (100), which rescales the energy and force gradients along
+# with the stress one. That is the transient of a fresh head predicting
+# ~0.11 eV/Angstrom^3 against labels of ~0.02, and it decays as the head finds
+# its scale. If energy metrics do not recover, this coefficient is the first
+# knob and clip_value the second.
+#
+# Retune after any change to element_references, the dataset, or energy_loss:
+# it is calibrated against their scales, not against anything intrinsic.
+stress_loss_coef: 1.0e4
