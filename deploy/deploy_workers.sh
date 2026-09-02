@@ -1,23 +1,40 @@
 #!/usr/bin/env bash
-# Deploy and run DFT workers on CPU machines.
+# Deploy and run DFT workers.
 #
-# Run from your LOCAL machine (VPN up). For each CPU machine this script:
+# Two fleets, selected with --vasp:
+#
+# psi4 (default, molecular). Conda on the bare host, N workers per machine under
+# supervisord, redis reached through an SSH tunnel to sr006. For each machine:
 #   1. Provisions SSH key + config for sr006 (idempotent)
 #   2. Installs miniconda if missing
 #   3. Creates conda env golf_dft_env if missing
-#   4. Copies the 3 worker source files (no repo clone needed)
+#   4. Copies the worker source files (no repo clone needed)
 #   5. Opens a persistent SSH tunnel  worker:6381 → sr006:6380
 #   6. Starts DFT workers under supervisord
 #
+# --vasp (materials). The worker runs inside the `vasp_1` container, which
+# already has VASP and the mounted payload, so there is no conda, no supervisord
+# and no tunnel — redis is reached directly. Exactly ONE worker per host:
+# duplicates oversubscribe the cores and cost ~3x throughput. Before starting
+# anything it verifies the installed PAW set is the release MP used, and refuses
+# to run if it is not: the wrong release shifts energies by 266 meV/atom on
+# FeNi3 and nothing in a VASP output reveals it.
+#
 # Usage:
-#   ./deploy_workers.sh                       # full deploy on all hosts
-#   ./deploy_workers.sh 192.168.16.78         # full deploy on one host
+#   ./deploy_workers.sh                       # psi4: full deploy on all hosts
+#   ./deploy_workers.sh 192.168.16.78         # psi4: one host
 #   ./deploy_workers.sh --status              # check workers + tunnel
 #   ./deploy_workers.sh --stop                # stop workers + tunnel
 #   ./deploy_workers.sh --logs [HOST]         # tail worker logs
 #   ./deploy_workers.sh -n 12 -t 8            # 12 workers × 8 threads
 #   ./deploy_workers.sh -u jovyan ...         # override SSH user
-#   ./deploy_workers.sh -w vasp_worker.py     # run VASP instead of psi4
+#
+#   ./deploy_workers.sh --vasp --check        # readiness of every VASP host
+#   ./deploy_workers.sh --vasp --sync-potentials   # push MP's PAW set to hosts
+#   ./deploy_workers.sh --vasp                # deploy + start one worker/host
+#   ./deploy_workers.sh --vasp --status       # what is running
+#   ./deploy_workers.sh --vasp --stop         # stop the workers
+#   ./deploy_workers.sh --vasp --logs         # tail the worker logs
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,15 +62,35 @@ PSI4_MEMORY="${PSI4_MEMORY:-8 GB}"
 CONDA_ENV="${CONDA_ENV:-golf_dft_env}"
 
 # Which oracle the workers run: worker.py (psi4, molecular) or vasp_worker.py
-# (VASP, periodic). VASP_* are only consumed by vasp_worker.py.
+# (VASP, periodic).
 WORKER_SCRIPT="${WORKER_SCRIPT:-worker.py}"
+
+# ── VASP fleet (--vasp) ──────────────────────────────────────────────────
+MODE="psi4"
+VASP_CONTAINER="${VASP_CONTAINER:-vasp_1}"
+# Reached directly; these hosts sit on the same network as redis, so unlike the
+# psi4 fleet there is no tunnel.
+VASP_REDIS_HOST="${VASP_REDIS_HOST:-192.168.16.206}"
+VASP_REDIS_PORT="${VASP_REDIS_PORT:-6380}"
+# 48 of the 96 cores. One worker per host, so this is the whole budget for it.
+VASP_THREADS="${VASP_THREADS:-48}"
+VASP_TIMEOUT="${VASP_TIMEOUT:-1200}"
 VASP_BIN="${VASP_BIN:-/tmp/vasp.6.4.0/bin/vasp_std}"
-VASP_MPI_LAUNCHER="${VASP_MPI_LAUNCHER:-mpiexec}"
-# Directory *containing* potpaw_PBE: ASE looks up
-# $VASP_PP_PATH/potpaw_PBE/<element>/POTCAR.
-VASP_PP_PATH="${VASP_PP_PATH:-/home/workspace}"
-# Brillouin-zone sampling, A^-1. Must match the training labels.
-VASP_KSPACING="${VASP_KSPACING:-0.22}"
+
+# Payload on the host; the container mounts it at /home/workspace/golf_worker.
+VASP_REMOTE_DIR="${VASP_REMOTE_DIR:-golf_worker}"
+
+# The PAW set. MP ran the original PBE release, which lives on the hosts as
+# ~/potpaw_new; ASE insists the directory be called potpaw_PBE, hence the
+# wrapper directory holding a *relative* symlink so it resolves both on the host
+# and under the container's /home/workspace mount. Do NOT point this at
+# /home/workspace: that resolves to ~/potpaw_PBE, the PBE_54/64 set, and costs
+# 266 meV/atom.
+VASP_POTCAR_SRC_DIR="${VASP_POTCAR_SRC_DIR:-potpaw_new}"
+VASP_PP_DIR="${VASP_PP_DIR:-vasp_pp_mp}"
+VASP_PP_PATH="${VASP_PP_PATH:-/home/workspace/$VASP_PP_DIR}"
+# Host holding the reference copy of the PAW set, used by --sync-potentials.
+VASP_POTCAR_SOURCE_HOST="${VASP_POTCAR_SOURCE_HOST:-a002v96n010}"
 
 ACTION="deploy"
 HOSTS=()
@@ -63,16 +100,29 @@ while [[ $# -gt 0 ]]; do
         --stop)         ACTION="stop";    shift ;;
         --logs)         ACTION="logs";    shift ;;
         --deploy)       ACTION="deploy";  shift ;;
+        --check)        ACTION="check";   shift ;;
+        --sync-potentials) ACTION="sync_potentials"; shift ;;
+        --vasp)         MODE="vasp"; WORKER_SCRIPT="vasp_worker.py"; shift ;;
         -u|--user)      SSH_USER="$2";    shift 2 ;;
         -i|--inventory) INVENTORY="$2";   shift 2 ;;
         -n|--num)       NUM_WORKERS="$2"; shift 2 ;;
-        -t|--threads)   THREADS_PER_WORKER="$2"; shift 2 ;;
+        -t|--threads)   THREADS_PER_WORKER="$2"; VASP_THREADS="$2"; shift 2 ;;
         -w|--worker)    WORKER_SCRIPT="$2"; shift 2 ;;
-        -h|--help)      sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,37p' "$0"; exit 0 ;;
         -*)             echo "Unknown option: $1" >&2; exit 1 ;;
         *)              HOSTS+=("$1");    shift ;;
     esac
 done
+
+if [[ "$MODE" == "vasp" ]]; then
+    INVENTORY_SECTION="vasp_workers"
+else
+    INVENTORY_SECTION="cpu_workers"
+fi
+
+if [[ "$MODE" != "vasp" && ( "$ACTION" == "check" || "$ACTION" == "sync_potentials" ) ]]; then
+    echo "ERROR: --${ACTION//_/-} is only meaningful with --vasp" >&2; exit 1
+fi
 
 # ── Parse inventory if no hosts given on CLI ─────────────────────────────
 if [[ ${#HOSTS[@]} -eq 0 ]]; then
@@ -81,8 +131,10 @@ if [[ ${#HOSTS[@]} -eq 0 ]]; then
     fi
     while IFS= read -r line; do
         HOSTS+=("$line")
-    done < <(awk '
-        /^[[:space:]]*\[/ { insec = ($0 ~ /^[[:space:]]*\[cpu_workers\][[:space:]]*$/); next }
+    done < <(awk -v want="$INVENTORY_SECTION" '
+        /^[[:space:]]*\[/ {
+            insec = ($0 ~ "^[[:space:]]*\\[" want "\\][[:space:]]*$"); next
+        }
         insec {
             sub(/#.*/, "")
             gsub(/^[[:space:]]+|[[:space:]]+$/, "")
@@ -110,7 +162,9 @@ for f in "${WORKER_FILES[@]}"; do
     fi
 done
 
-if [[ ! -f "$ENV_FILE" ]]; then
+# Only the psi4 fleet builds a conda env; the VASP container already has what it
+# needs (ase/numpy/scipy/redis were copied into the payload directory).
+if [[ "$MODE" != "vasp" && ! -f "$ENV_FILE" ]]; then
     echo "ERROR: missing env file: $ENV_FILE" >&2; exit 1
 fi
 
@@ -354,6 +408,176 @@ sleep 3
 STARTEOF
 }
 
+# ── VASP fleet (--vasp) ──────────────────────────────────────────────────
+# The numeric suffix of the hostname, so a worker keeps the same client id no
+# matter what order the inventory is in. Falls back to a hash of the name.
+vasp_client_id() {
+    local host="$1" digits
+    digits="$(printf '%s' "$host" | tr -cd '0-9' | tail -c 3)"
+    if [[ -n "$digits" ]]; then
+        printf '%d' "$((10#$digits))"
+    else
+        printf '%d' "$(( $(printf '%s' "$host" | cksum | cut -d' ' -f1) % 1000 ))"
+    fi
+}
+
+# Is this host ready to run a worker? Prints one line and returns non-zero if
+# anything is missing.
+vasp_check_host() {
+    local user="$1" host="$2"
+    local out
+    out=$(remote "$user" "$host" bash -s -- "$VASP_CONTAINER" "$VASP_BIN" \
+        "$VASP_REMOTE_DIR" "$VASP_PP_DIR" "$VASP_POTCAR_SRC_DIR" <<'CHKEOF' 2>&1
+CONTAINER="$1"; VASP_BIN="$2"; REMOTE_DIR="$3"; PP_DIR="$4"; POTCAR_SRC="$5"
+problems=""
+docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER" || problems="${problems}no-container "
+shm=$(docker exec "$CONTAINER" sh -c 'df -BG /dev/shm 2>/dev/null | awk "NR==2{print \$2}"' 2>/dev/null | tr -d 'G')
+[ -n "$shm" ] && [ "$shm" -ge 32 ] 2>/dev/null || problems="${problems}shm=${shm:-?}G(need>=32) "
+docker exec "$CONTAINER" sh -c "[ -x '$VASP_BIN' ]" 2>/dev/null || problems="${problems}no-vasp_std "
+[ -d "$HOME/$REMOTE_DIR" ] || problems="${problems}no-payload "
+[ -d "$HOME/$POTCAR_SRC" ] || problems="${problems}no-${POTCAR_SRC} "
+[ -e "$HOME/$PP_DIR/potpaw_PBE" ] || problems="${problems}no-${PP_DIR}-link "
+running=$(docker exec "$CONTAINER" sh -c 'ps -eo args 2>/dev/null | awk "/[d]istributed_dft.dft_client/{n++} END{print n+0}"' 2>/dev/null)
+running=${running:-0}
+echo "load=$(cut -d' ' -f1 /proc/loadavg) workers=${running} ${problems:-ready}"
+CHKEOF
+    ) || { echo "[$host] UNREACHABLE"; return 1; }
+
+    printf '[%s] %s\n' "$host" "$out"
+    [[ "$out" == *ready* ]]
+}
+
+# Copy MP's PAW release from the reference host. Goes host-to-host over the
+# internal network rather than through the laptop; the hosts cannot resolve each
+# other by name, so the source IP is taken from the local ssh config.
+vasp_sync_potentials() {
+    local user="$1" host="$2"
+
+    if remote "$user" "$host" "[ -d \$HOME/${VASP_POTCAR_SRC_DIR} ]" 2>/dev/null; then
+        echo "[$host] ${VASP_POTCAR_SRC_DIR} already present"
+    else
+        local src_ip
+        src_ip="$(ssh -G "$VASP_POTCAR_SOURCE_HOST" 2>/dev/null | awk '/^hostname /{print $2}')"
+        if [[ -z "$src_ip" ]]; then
+            echo "[$host] ERROR: cannot resolve ${VASP_POTCAR_SOURCE_HOST}" >&2; return 1
+        fi
+        echo "[$host] pulling ${VASP_POTCAR_SRC_DIR} from ${VASP_POTCAR_SOURCE_HOST} (${src_ip})..."
+        # -A so the pull authenticates with the local agent; the hosts hold no
+        # keys of their own.
+        ssh -A -o BatchMode=yes "${user}@${host}" \
+            "rsync -a --info=stats1 -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' \
+             '${src_ip}:~/${VASP_POTCAR_SRC_DIR}/' \$HOME/${VASP_POTCAR_SRC_DIR}/" || return 1
+    fi
+
+    echo "[$host] ensuring ${VASP_PP_DIR}/potpaw_PBE -> ../${VASP_POTCAR_SRC_DIR}"
+    # Relative, so the same link resolves on the host and under the container's
+    # /home/workspace mount.
+    remote "$user" "$host" \
+        "mkdir -p \$HOME/${VASP_PP_DIR} && ln -sfn ../${VASP_POTCAR_SRC_DIR} \$HOME/${VASP_PP_DIR}/potpaw_PBE && ls -l \$HOME/${VASP_PP_DIR}/potpaw_PBE"
+}
+
+# Refuse to start on the wrong PAW release. This is the guard that keeps a
+# silent 266 meV/atom error out of the replay buffer.
+vasp_verify_potcars() {
+    local user="$1" host="$2" out
+    out=$(remote "$user" "$host" \
+        "docker exec -e PYTHONPATH=/home/workspace/${VASP_REMOTE_DIR} -e VASP_PP_PATH=${VASP_PP_PATH} ${VASP_CONTAINER} \
+         python3 -c 'from distributed_dft.vasp_worker import check_potcar_set; import sys; c = check_potcar_set(); print(c or \"PAW set OK\"); sys.exit(1 if c else 0)'" 2>&1) || {
+        echo "[$host] REFUSING TO START: $out" >&2
+        return 1
+    }
+    echo "[$host] $out"
+}
+
+vasp_deploy() {
+    local user="$1" host="$2"
+
+    vasp_check_host "$user" "$host" || {
+        echo "[$host] not ready — fix the above (or run --sync-potentials) and retry" >&2
+        return 1
+    }
+
+    echo "[$host] syncing distributed_dft/..."
+    remote "$user" "$host" "mkdir -p \$HOME/${VASP_REMOTE_DIR}/distributed_dft \$HOME/${VASP_REMOTE_DIR}/logs \$HOME/${VASP_REMOTE_DIR}/scratch"
+    for f in "${WORKER_FILES[@]}"; do
+        scp -q -o BatchMode=yes "$SRC_DIR/$f" "${user}@${host}:~/${VASP_REMOTE_DIR}/distributed_dft/$f"
+    done
+
+    vasp_verify_potcars "$user" "$host" || return 1
+
+    # One worker per host: stop whatever is there before starting. The bracket
+    # keeps pkill from matching its own command line and killing the shell.
+    echo "[$host] stopping any existing worker..."
+    remote "$user" "$host" \
+        "docker exec ${VASP_CONTAINER} bash -lc 'pkill -f \"[d]istributed_dft/dft_client\" || true'" || true
+    sleep 2
+
+    local cid; cid="$(vasp_client_id "$host")"
+    echo "[$host] starting worker (client-id ${cid}, ${VASP_THREADS} threads)..."
+    remote "$user" "$host" "docker exec -d \
+        -e PYTHONPATH=/home/workspace/${VASP_REMOTE_DIR} \
+        -e VASP_PP_PATH=${VASP_PP_PATH} \
+        -e VASP_BIN=${VASP_BIN} \
+        ${VASP_CONTAINER} bash -lc 'cd /home/workspace/${VASP_REMOTE_DIR} && exec python3 \
+            distributed_dft/dft_client.py \
+            --redis-host ${VASP_REDIS_HOST} --redis-port ${VASP_REDIS_PORT} \
+            --num-threads ${VASP_THREADS} --timeout ${VASP_TIMEOUT} \
+            --client-id ${cid} \
+            --client-dir /home/workspace/${VASP_REMOTE_DIR}/scratch \
+            --log-dir /home/workspace/${VASP_REMOTE_DIR}/logs \
+            --dft-script /home/workspace/${VASP_REMOTE_DIR}/distributed_dft/${WORKER_SCRIPT} \
+            >> /home/workspace/${VASP_REMOTE_DIR}/logs/worker.out 2>&1'"
+
+    sleep 3
+    vasp_status "$user" "$host"
+}
+
+vasp_status() {
+    local user="$1" host="$2"
+    remote "$user" "$host" bash -s -- "$VASP_CONTAINER" <<'VSTATEOF'
+CONTAINER="$1"
+n=$(docker exec "$CONTAINER" sh -c 'ps -eo args 2>/dev/null | awk "/[d]istributed_dft.dft_client/{n++} END{print n+0}"' 2>/dev/null)
+# Live ranks only: a finished mpiexec leaves zombies behind and counting those
+# makes an idle host look busy.
+v=$(docker exec "$CONTAINER" sh -c 'ps -eo stat,args 2>/dev/null | awk "/[v]asp_std/ && \$1 !~ /^Z/ {n++} END{print n+0}"' 2>/dev/null)
+n=${n:-0}; v=${v:-0}
+echo "workers=${n} (expect 1)  vasp ranks=${v}  load=$(cut -d' ' -f1 /proc/loadavg)"
+[ "$n" -gt 1 ] && echo "  WARNING: more than one worker — they will oversubscribe the cores"
+exit 0
+VSTATEOF
+}
+
+vasp_stop() {
+    local user="$1" host="$2"
+    remote "$user" "$host" bash -s -- "$VASP_CONTAINER" <<'VSTOPEOF'
+CONTAINER="$1"
+docker exec "$CONTAINER" bash -lc 'pkill -f "[d]istributed_dft/dft_client" || true'
+sleep 2
+# Ranks outlive the client that launched them, and an orphaned mpiexec keeps
+# holding cores.
+docker exec "$CONTAINER" bash -lc '
+for pid in $(ps -eo pid,ppid,comm | awk "\$2==1 && \$3 ~ /mpiexec/ {print \$1}"); do
+    kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+done
+sleep 2
+pkill -9 -f "[v]asp_std" 2>/dev/null || true' || true
+left=$(docker exec "$CONTAINER" sh -c 'ps -eo args 2>/dev/null | awk "/[d]istributed_dft.dft_client/{n++} END{print n+0}"' 2>/dev/null)
+echo "stopped; workers now: ${left:-0}"
+VSTOPEOF
+}
+
+vasp_logs() {
+    local user="$1" host="$2"
+    remote "$user" "$host" bash -s -- "$VASP_REMOTE_DIR" <<'VLOGEOF'
+REMOTE_DIR="$1"
+cd "$HOME/$REMOTE_DIR/logs" 2>/dev/null || { echo "no logs dir"; exit 0; }
+for f in $(ls -t *.log worker.out 2>/dev/null | head -3); do
+    echo "=== $f ==="
+    tail -25 "$f"
+done
+VLOGEOF
+}
+
 # ── Action handlers ──────────────────────────────────────────────────────
 do_deploy() {
     local user="$1" host="$2"
@@ -411,21 +635,39 @@ LOGSEOF
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────
-echo "Action: ${ACTION}   user: ${SSH_USER}"
-echo "Workers: ${NUM_WORKERS} × ${THREADS_PER_WORKER} threads"
-echo "Tunnel:  localhost:${LOCAL_REDIS_PORT} → ${REDIS_ALIAS}:${REMOTE_REDIS_PORT}"
+echo "Action: ${ACTION}   mode: ${MODE}   user: ${SSH_USER}"
+if [[ "$MODE" == "vasp" ]]; then
+    echo "Workers: 1 per host × ${VASP_THREADS} threads, in container ${VASP_CONTAINER}"
+    echo "Redis:   ${VASP_REDIS_HOST}:${VASP_REDIS_PORT} (direct, no tunnel)"
+    echo "PAW set: ${VASP_PP_PATH} -> ~/${VASP_POTCAR_SRC_DIR}"
+else
+    echo "Workers: ${NUM_WORKERS} × ${THREADS_PER_WORKER} threads"
+    echo "Tunnel:  localhost:${LOCAL_REDIS_PORT} → ${REDIS_ALIAS}:${REMOTE_REDIS_PORT}"
+fi
+echo "Hosts:   ${HOSTS[*]}"
 echo "──────────────────────────────────────────────────────────────────────"
 
 rc=0
 for host in "${HOSTS[@]}"; do
     echo ""
     echo "══ ${host} ══"
-    case "$ACTION" in
-        deploy) do_deploy "$SSH_USER" "$host" || rc=1 ;;
-        status) do_status "$SSH_USER" "$host" || rc=1 ;;
-        stop)   do_stop   "$SSH_USER" "$host" || rc=1 ;;
-        logs)   do_logs   "$SSH_USER" "$host" || rc=1 ;;
-    esac
+    if [[ "$MODE" == "vasp" ]]; then
+        case "$ACTION" in
+            deploy)          vasp_deploy "$SSH_USER" "$host" || rc=1 ;;
+            check)           vasp_check_host "$SSH_USER" "$host" || rc=1 ;;
+            sync_potentials) vasp_sync_potentials "$SSH_USER" "$host" || rc=1 ;;
+            status)          vasp_status "$SSH_USER" "$host" || rc=1 ;;
+            stop)            vasp_stop   "$SSH_USER" "$host" || rc=1 ;;
+            logs)            vasp_logs   "$SSH_USER" "$host" || rc=1 ;;
+        esac
+    else
+        case "$ACTION" in
+            deploy) do_deploy "$SSH_USER" "$host" || rc=1 ;;
+            status) do_status "$SSH_USER" "$host" || rc=1 ;;
+            stop)   do_stop   "$SSH_USER" "$host" || rc=1 ;;
+            logs)   do_logs   "$SSH_USER" "$host" || rc=1 ;;
+        esac
+    fi
 done
 
 exit "$rc"
