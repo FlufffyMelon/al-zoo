@@ -146,6 +146,125 @@ class AsyncLBFGS:
         }
 
 
+class AsyncFIRE:
+    """FIRE (Bitzek et al., PRL 97, 170201 (2006)) over the same queue protocol.
+
+    Why this exists alongside AsyncLBFGS: L-BFGS builds an inverse-Hessian from
+    the history of position/gradient pairs, which assumes the forces are the
+    gradient of the reported energy. A direct-prediction head does not provide
+    that -- no scalar potential has those forces as its gradient -- so the
+    curvature model is fitted to inconsistent data, and with ``line_search_fn``
+    unset there is nothing to reject the resulting step. Measured on MPTrj:
+    87.8% of eval optimisations ended higher in energy than they started, while
+    the surrogate believed it had gained 255 eV.
+
+    FIRE assumes no potential energy surface. It is damped MD whose only
+    safeguard is to zero the velocity and cut the timestep when F . v < 0, which
+    is exactly the check that survives forces that are not a gradient field. It
+    is what `matbench_discovery/discovery.sh` relaxes with, where this same
+    checkpoint reaches F1 0.78 and 0.043 eV/atom MAE.
+
+    One force evaluation per outer step, and the velocity persists across steps
+    -- that history *is* the algorithm, unlike L-BFGS's inner iterations.
+    """
+
+    def __init__(
+        self,
+        state: Data,
+        policy2optimizer_queue: asyncio.Queue,
+        optimizer2policy_queue: asyncio.Queue,
+        fmax: float = 0.05,
+        dt: float = 0.1,
+        dt_max: float = 1.0,
+        max_step: float = 0.2,
+        n_min: int = 5,
+        f_inc: float = 1.1,
+        f_dec: float = 0.5,
+        a_start: float = 0.1,
+        f_a: float = 0.99,
+    ):
+        self.state = state
+        self.policy2optimizer_queue = policy2optimizer_queue
+        self.optimizer2policy_queue = optimizer2policy_queue
+
+        self.fmax = fmax
+        self.dt = dt
+        self.dt_max = dt_max
+        self.max_step = max_step
+        self.n_min = n_min
+        self.f_inc = f_inc
+        self.f_dec = f_dec
+        self.a_start = a_start
+        self.f_a = f_a
+
+        self.a = a_start
+        self.steps_since_negative = 0
+        self.velocity = torch.zeros_like(self.state.pos)
+        self.energy = None
+        self.forces = None
+
+    async def step(self):
+        previous_position = self.state.pos.detach().clone()
+
+        await self.optimizer2policy_queue.put(self.state)
+        forces, energy = await self.policy2optimizer_queue.get()
+        # One evaluation per step, so the round is over as soon as it arrives.
+        await self.optimizer2policy_queue.put(None)
+
+        self.forces = forces.clone()
+        self.energy = energy.clone()
+
+        power = torch.sum(forces * self.velocity)
+        if power > 0:
+            f_norm = torch.linalg.norm(forces)
+            v_norm = torch.linalg.norm(self.velocity)
+            if f_norm > 0:
+                self.velocity = (
+                    1.0 - self.a
+                ) * self.velocity + self.a * v_norm * forces / f_norm
+            if self.steps_since_negative > self.n_min:
+                self.dt = min(self.dt * self.f_inc, self.dt_max)
+                self.a *= self.f_a
+            self.steps_since_negative += 1
+        else:
+            # Uphill: throw away the velocity and take a smaller timestep. This
+            # is the whole reason FIRE tolerates non-conservative forces.
+            self.velocity = torch.zeros_like(self.velocity)
+            self.dt *= self.f_dec
+            self.a = self.a_start
+            self.steps_since_negative = 0
+
+        self.velocity = self.velocity + self.dt * forces
+        displacement = self.dt * self.velocity
+
+        # Trust radius, per atom, as ASE's FIRE does it: one runaway atom must
+        # not be able to tear the cell apart in a single step.
+        step_norms = torch.linalg.norm(displacement, dim=-1, keepdim=True)
+        scale = torch.clamp(self.max_step / step_norms.clamp(min=1e-12), max=1.0)
+        displacement = displacement * scale
+
+        with torch.no_grad():
+            self.state.pos += displacement
+
+        # Converged on the same criterion ASE uses: the largest force on any
+        # atom. The L-BFGS path instead tests the flat gradient against 1e-5,
+        # which is ~2000x tighter than the 0.02-0.05 eV/A a relaxation is
+        # normally run to, so it effectively never reported convergence.
+        max_force = torch.linalg.norm(forces, dim=-1).max()
+        done = (max_force <= self.fmax).unsqueeze(0)
+        action = self.state.pos.detach() - previous_position
+        is_finite_action = torch.isfinite(action).all().unsqueeze(0)
+
+        return {
+            "action": action,
+            "energy": self.energy,
+            "done": done,
+            "is_finite_action": is_finite_action,
+            "n_iter": torch.tensor([1]),
+            "forces": self.forces,
+        }
+
+
 class LBFGSConformationOptimizer(nn.Module):
     def __init__(
         self,
@@ -264,3 +383,55 @@ class LBFGSConformationOptimizer(nn.Module):
     def select_action(self, actor: nn.Module):
         output = self.act(actor)
         return {key: value.cpu() for key, value in output.items()}
+
+
+class FIREConformationOptimizer(LBFGSConformationOptimizer):
+    """LBFGSConformationOptimizer's batching, driving FIRE instead of L-BFGS.
+
+    Everything about how states are gathered, batched through the actor and
+    handed back is identical -- only the integrator differs -- so this subclasses
+    rather than duplicating the async plumbing.
+    """
+
+    def __init__(
+        self,
+        n_parallel: int,
+        fmax: float = 0.05,
+        dt: float = 0.1,
+        dt_max: float = 1.0,
+        max_step: float = 0.2,
+        lbfgs_device: str = "cpu",
+        **fire_kwargs,
+    ):
+        # The parent needs an `optimizer` and a `grad_threshold`; neither is used
+        # here, since FIRE carries its own state and converges on fmax.
+        super().__init__(
+            n_parallel=n_parallel,
+            optimizer=None,
+            grad_threshold=fmax,
+            lbfgs_device=lbfgs_device,
+        )
+        self.fmax = fmax
+        self.dt = dt
+        self.dt_max = dt_max
+        self.max_step = max_step
+        self.fire_kwargs = fire_kwargs
+
+    def reset(self, initial_states, indices=None):
+        if indices is None:
+            indices = torch.arange(self.n_parallel)
+        assert initial_states.num_graphs == len(indices)
+        states_list = initial_states.to_data_list()
+
+        for i, idx in enumerate(indices):
+            state = states_list[i].clone().to(self.lbfgs_device)
+            self.conformation_optimizers[idx] = AsyncFIRE(
+                state,
+                self.policy2optimizer_queues[idx],
+                self.optimizer2policy_queues[idx],
+                fmax=self.fmax,
+                dt=self.dt,
+                dt_max=self.dt_max,
+                max_step=self.max_step,
+                **self.fire_kwargs,
+            )

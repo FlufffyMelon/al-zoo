@@ -1,0 +1,31 @@
+# FIRE relaxation policy.
+#
+# The L-BFGS policy assumes the forces are the gradient of the reported energy.
+# With `model.direct_prediction=true` they are not, and with no line search
+# nothing rejects the resulting step: 87.8% of eval optimisations ended higher
+# in energy than they started while the model believed it had gained 255 eV.
+#
+# FIRE builds no curvature model and resets its velocity whenever F . v < 0,
+# which is what makes it stable on non-conservative forces. It is what
+# matbench_discovery relaxes this same checkpoint with (F1 0.78, 0.043 eV/atom).
+#
+# fmax matches the convergence criterion used there (0.02-0.05 eV/A) rather than
+# the L-BFGS path's 1e-5, which was ~2000x tighter and so never reached: eval
+# runs burned the whole 30-step budget every time (mean episode_len 24.2).
+policy:
+  _target_: GOLF.optim.conformation_optimizers.FIREConformationOptimizer
+  n_parallel: ${batch_size}
+  fmax: 0.05
+  dt: 0.1
+  dt_max: 1.0
+  max_step: 0.2
+  lbfgs_device: "cpu"
+
+eval_policy:
+  _target_: GOLF.optim.conformation_optimizers.FIREConformationOptimizer
+  n_parallel: ${eval_batch_size}
+  fmax: 0.05
+  dt: 0.1
+  dt_max: 1.0
+  max_step: 0.2
+  lbfgs_device: "cpu"

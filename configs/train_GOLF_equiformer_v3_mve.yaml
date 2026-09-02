@@ -63,7 +63,7 @@ defaults:
   - _self_
   - data: GOLF_dataloader_aselmdb.yaml
   - trainer: equiformer_v3_mve_trainer.yaml
-  - policy: lbfgs.yaml
+  - policy: fire.yaml
   - wrapper: optimization_aselmdb.yaml
   - model: equiformer_v3_mve.yaml
   - logger: wandb_logger.yaml
