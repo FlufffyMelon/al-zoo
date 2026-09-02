@@ -12,7 +12,7 @@ import json
 from GOLF.data import collect_new_conformations
 from GOLF.uncertainty import NeuralOracle
 from GOLF.uncertainty.calibration import calibrate_threshold, apply_calibrated_threshold
-from GOLF.evaluate import evaluate_during_training
+from GOLF.evaluate import _is_ev_pipeline, evaluate_during_training
 from GOLF.utils import recollate_batch
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
@@ -32,6 +32,7 @@ from .utils import (
     write_to_db,
 )
 from distributed_dft.golf_client import add_task, get_result
+from distributed_dft.utils import unpack_result
 
 
 def train_baseline(cfg: DictConfig):
@@ -495,6 +496,10 @@ def evaluate(config: DictConfig) -> None:
             conformation_id=conformation_id,
             initial_energy_ground_truth=initial_energies[i].item(),
             optimal_energy_ground_truth=optimal_energy.item(),
+            # Success is scored per atom on the materials path; see the
+            # thresholds in GOLF/utils/evaluation_utils.py.
+            natoms=int(batch.natoms[i]),
+            energy_unit="ev" if _is_ev_pipeline(env) else "hartree",
         )
 
     start_time = time.perf_counter()
@@ -623,7 +628,7 @@ def evaluate(config: DictConfig) -> None:
             finished_ids.append((conformation_id, step, task_id))
             to_remove.append((conformation_id, step, task_id))
 
-            conformation_id, step, energy, force = result
+            conformation_id, step, energy, force, _ = unpack_result(result)
             if energy is None:
                 print(
                     f"DFT did not converged: conformation_id={conformation_id} step={step}",
@@ -724,6 +729,8 @@ def evaluate(config: DictConfig) -> None:
                 conformation_id=conformation_id,
                 initial_energy_ground_truth=initial_energies[i].item(),
                 optimal_energy_ground_truth=optimal_energy.item(),
+                natoms=int(batch.natoms[i]),
+                energy_unit="ev" if _is_ev_pipeline(env) else "hartree",
             )
 
         # Break if all conformations have been optimized
@@ -745,7 +752,7 @@ def evaluate(config: DictConfig) -> None:
             finished_ids.append((conformation_id, step, task_id))
             to_remove.append((conformation_id, step, task_id))
 
-            conformation_id, step, energy, force = result
+            conformation_id, step, energy, force, _ = unpack_result(result)
             if energy is None:
                 print(
                     f"DFT did not converge: conformation_id={conformation_id} step={step}",
@@ -803,12 +810,29 @@ def evaluate(config: DictConfig) -> None:
 
     # Compute summary statistics
     success_count = 0.0
+    # Only the materials path reports this one: it is the same question asked at
+    # the thermal scale (25 meV/atom) rather than the strict one (1 meV/atom).
+    thermal_success_count = 0.0
+    has_thermal = False
     divergence_count = 0.0
     avg_pct_optimized = 0.0
     avg_delta_to_optimal = 0.0
     for metric in metrics:
-        success_count += metric["success"]
-        divergence_count += metric["divergence"]
+        # Successes are counted over the conformations that did not diverge,
+        # because that is what they are divided by below. A diverged run can
+        # still look close to the optimum when the frame started there, which
+        # for MPTrj is the common case, so counting it would let the percentage
+        # exceed 100.
+        diverged = metric["divergence"]
+        divergence_count += diverged
+        if diverged:
+            continue
+        # .get: a materials conformation whose atom count never arrived carries
+        # no verdict at all, rather than a wrong one.
+        success_count += metric.get("success", 0)
+        if "success_thermal" in metric:
+            thermal_success_count += metric["success_thermal"]
+            has_thermal = True
         if metric["pct_of_minimized_energy"]:
             avg_pct_optimized += metric["pct_of_minimized_energy"]
         if metric["delta_to_optimal_energy"]:
@@ -818,11 +842,18 @@ def evaluate(config: DictConfig) -> None:
     # avg_pct_optimized = avg_pct_optimized / len(metrics) * 100
     # avg_delta_to_optimal = avg_delta_to_optimal / len(metrics)
 
+    # Everything below is averaged over the conformations that converged, so an
+    # eval batch where all of them diverged would divide by zero.
     converged_count = len(metrics) - divergence_count
-    success_pct = (success_count / converged_count) * 100
-    divergence_pct = (divergence_count / len(metrics)) * 100
-    avg_pct_optimized = avg_pct_optimized / converged_count * 100
-    avg_delta_to_optimal = avg_delta_to_optimal / converged_count
+    divergence_pct = (divergence_count / len(metrics)) * 100 if metrics else 0.0
+    if converged_count:
+        success_pct = (success_count / converged_count) * 100
+        avg_pct_optimized = avg_pct_optimized / converged_count * 100
+        avg_delta_to_optimal = avg_delta_to_optimal / converged_count
+    else:
+        success_pct = 0.0
+        avg_pct_optimized = 0.0
+        avg_delta_to_optimal = 0.0
 
     # Collect done_step values for distribution visualization
     done_steps = [metric["done_step"] for metric in metrics]
@@ -839,6 +870,11 @@ def evaluate(config: DictConfig) -> None:
         "time_elapsed_seconds": time_elapsed,
         "optimizations_per_second": round(n_conf / time_elapsed, 3),
     }
+    if has_thermal:
+        summary_metrics["success_thermal_pct"] = (
+            (thermal_success_count / converged_count) * 100 if converged_count else 0.0
+        )
+        summary_metrics["success_thermal_count"] = thermal_success_count
 
     # Extract step-specific metrics
     if early_stop_steps:

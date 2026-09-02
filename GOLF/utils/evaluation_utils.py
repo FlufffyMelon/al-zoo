@@ -10,7 +10,79 @@ import numpy as np
 import orjson
 import torch
 
+# How close to the relaxed structure counts as success. Defined here so the
+# training stats below and GOLF/evaluate.py score the same thing.
+#
+# Molecular (Hartree): 1 kcal/mol for the whole system, the usual
+# chemical-accuracy bar. A molecule has a fixed atom count, so per-system and
+# per-atom say the same thing and this stays comparable with published numbers.
 KCAL2HARTREE = 0.0015936
+
+# Materials (eV): per **atom**. A crystal's cell is an arbitrary choice -- the
+# same physics in a doubled supercell doubles a per-system error -- so a
+# per-system bar holds a big cell to a stricter standard than a small one for no
+# physical reason. Measured on MPTrj: two cells relaxed to an identical
+# 2.8 meV/atom, and a per-system bar passed the 4-atom one while failing the
+# 28-atom one.
+#
+# 1 meV/atom is the Delta-gauge scale, where independent DFT codes agree on the
+# same solid (Lejaeghere et al., Science 351, aad3000 (2016)): "found the
+# minimum". 25 meV/atom is kT at 300 K, also roughly where observed inorganic
+# polymorphs sit (median ~15 meV/atom above the hull): "close enough that room
+# temperature washes out the difference". Both are reported, because the strict
+# one reads 0% until the policy is genuinely good and the thermal one is what
+# shows progress before that.
+EV_PER_ATOM_SUCCESS_THRESHOLD = 0.001
+EV_PER_ATOM_THERMAL_THRESHOLD = 0.025
+
+# Floor on the *cell* energy a frame must have to spare before its optimisation
+# is scored at all, on top of the per-atom floor. The two catch different things
+# and a frame has to clear both.
+#
+# Per atom: is the frame actually off its minimum, or already there?
+# Per cell: is the gap bigger than the noise the comparison is made through?
+# That noise does not scale down with cell size. Measured on this setup: the
+# oracle reproduces MPTrj labels to |mean| 4.4 meV/atom, ~66 meV on a median
+# 15-atom cell, and `final_energy` itself is only good to MPTrj's own +/-10
+# meV/atom filter -- which over 145748 rows leaves 3026 frames (2.1%) sitting
+# more than 100 meV/cell *below* their own relaxed reference, median 40 atoms.
+# Against a median headroom of 16.5 meV/cell, most frames carry no measurable
+# signal at all, and scoring them reports the noise.
+EV_PER_CELL_HEADROOM_THRESHOLD = 0.05
+
+
+def has_optimisation_headroom(
+    delta_initial_optimal: Optional[float],
+    natoms: Optional[int] = None,
+    energy_unit: str = "hartree",
+) -> bool:
+    """Is the initial structure far enough above the relaxed one to score a ratio?
+
+    "Percent of the available energy recovered" divides by this gap, so it needs
+    the gap to be real. For materials it often is not: an MPTrj frame can *be*
+    the relaxed structure (gap exactly 0, a division by zero) or sit just below
+    it (gap negative, giving a backwards percentage), because the builder keeps
+    frames from 10 meV/atom below the relaxed energy upwards. Measured over the
+    dataset, the median frame is only 1 meV/atom above its relaxed structure.
+
+    Materials frames have to clear both floors: per atom, that the frame is off
+    its minimum at all, and per cell, that the gap is larger than the noise the
+    comparison is made through. Neither implies the other -- a 200-atom cell can
+    be 0.5 meV/atom off its minimum (nothing to recover, but 100 meV/cell) and a
+    4-atom cell can be 5 meV/atom off (real per atom, but 20 meV/cell, under the
+    scatter). The molecular path needs only one test, because 1 kcal/mol per
+    system is already an absolute floor and the atom count is fixed.
+    """
+    if delta_initial_optimal is None or delta_initial_optimal <= 0:
+        return False
+    if energy_unit == "ev":
+        if not natoms:
+            return False
+        return (
+            delta_initial_optimal / natoms >= EV_PER_ATOM_SUCCESS_THRESHOLD
+            and delta_initial_optimal >= EV_PER_CELL_HEADROOM_THRESHOLD
+        )
+    return delta_initial_optimal >= KCAL2HARTREE
 
 
 @dataclass
@@ -31,14 +103,49 @@ class ConformationOptimizationStats:
     non_finite_action_step: int = -1
     done_step: int = -1
     step2stats: Dict[int, StepStats] = field(default_factory=dict)
+    # Needed only to score success, and only on the materials path, where the
+    # threshold is per atom. Passed in explicitly rather than sniffed from the
+    # energies: the caller knows which dataset it is optimising and this module
+    # deliberately does not import the envs.
+    natoms: Optional[int] = None
+    energy_unit: str = "hartree"
+
+    def success_flags(self, delta_to_optimal: float) -> Dict[str, int]:
+        """Success verdicts for this pipeline's units.
+
+        Empty when the answer is not defined: an eV run whose atom count was not
+        supplied, or a frame with no room to improve on. The second case would
+        otherwise score a free success -- a frame that starts at (or below) its
+        reference passes any threshold without the policy doing anything, and
+        15.4% of this dataset starts below it.
+        """
+        if self.energy_unit != "ev":
+            return {"success": int(delta_to_optimal < KCAL2HARTREE)}
+        if not self.natoms:
+            return {}
+        available = self.initial_energy_ground_truth - self.optimal_energy_ground_truth
+        if not has_optimisation_headroom(available, self.natoms, self.energy_unit):
+            return {}
+        per_atom = delta_to_optimal / self.natoms
+        return {
+            "success": int(per_atom < EV_PER_ATOM_SUCCESS_THRESHOLD),
+            "success_thermal": int(per_atom < EV_PER_ATOM_THERMAL_THRESHOLD),
+        }
 
     def pct(self, energy_ground_truth: Optional[float]) -> Optional[float]:
+        """Fraction of the available energy this step recovered.
+
+        None when there is no available energy to speak of -- see
+        has_optimisation_headroom; a materials frame can start at or below its
+        relaxed structure, which would divide by zero or by a negative.
+        """
         if energy_ground_truth is None:
             return None
 
-        return (self.initial_energy_ground_truth - energy_ground_truth) / (
-            self.initial_energy_ground_truth - self.optimal_energy_ground_truth
-        )
+        available = self.initial_energy_ground_truth - self.optimal_energy_ground_truth
+        if not has_optimisation_headroom(available, self.natoms, self.energy_unit):
+            return None
+        return (self.initial_energy_ground_truth - energy_ground_truth) / available
 
     def to_dict(self) -> Dict[str, Any]:
         result = {
@@ -51,7 +158,9 @@ class ConformationOptimizationStats:
         }
 
         # Calculate delta between final energy and optimal energy, percent
-        # of minimized energy & wether optimization was successful (within 1 kcal/mol)
+        # of minimized energy & whether optimization was successful (see the
+        # thresholds at the top of this module: 1 kcal/mol per system for
+        # molecules, 1 and 25 meV per atom for materials).
         final_energy = self.step2stats[self.done_step].energy_ground_truth
         if final_energy is None:
             result["delta_to_optimal_energy"] = None
@@ -60,7 +169,7 @@ class ConformationOptimizationStats:
             result["delta_to_optimal_energy"] = float(
                 final_energy - self.optimal_energy_ground_truth
             )
-            result["success"] = int(result["delta_to_optimal_energy"] < KCAL2HARTREE)
+            result.update(self.success_flags(result["delta_to_optimal_energy"]))
 
         result["pct_of_minimized_energy"] = self.pct(final_energy)
         result["divergence"] = int(

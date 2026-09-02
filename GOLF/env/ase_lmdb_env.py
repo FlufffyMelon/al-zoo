@@ -105,12 +105,29 @@ class AseLmdbMixin:
         # In eV here; BasicEnv applies energy_scale afterwards.
         energy = reference_energy(energy, numbers, self.element_references)
 
+        data = {"energy": energy, "forces": forces.tolist()}
+
+        # The energy of this frame's relaxed structure, i.e. how far down the
+        # optimisation could get. MPTrj does not ship it per frame -- it is
+        # derived from `e_per_atom_relaxed` by
+        # scripts/utils/add_final_energies.py, which writes it into the row as
+        # `final_energy` -- so datasets built before that simply lack it, and
+        # the metrics that divide by it stay undefined rather than wrong.
+        #
+        # Referenced exactly like the label above: it is compared against oracle
+        # energies, which DFTOracle references with the same table.
+        final_energy = atoms.info.get("final_energy")
+        if final_energy is not None:
+            data["optimal_energy"] = reference_energy(
+                float(final_energy), numbers, self.element_references
+            )
+
         return {
             "numbers": numbers.tolist(),
             "positions": atoms.get_positions().tolist(),
             "cell": np.asarray(atoms.get_cell()).tolist(),
             "pbc": np.asarray(atoms.get_pbc()).tolist(),
-            "data": {"energy": energy, "forces": forces.tolist()},
+            "data": data,
         }
 
 

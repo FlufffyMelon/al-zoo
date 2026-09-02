@@ -4,8 +4,66 @@ from typing import Optional
 
 import numpy as np
 import torch
+from GOLF.env.ase_lmdb_env import AseLmdbMixin
 from GOLF.uncertainty.surrogate_oracles import RdkitOracle
-from GOLF.utils import KCAL2HARTREE, recollate_batch
+from GOLF.utils import (
+    EV_PER_ATOM_SUCCESS_THRESHOLD,
+    EV_PER_ATOM_THERMAL_THRESHOLD,
+    KCAL2HARTREE,
+    has_optimisation_headroom,
+    recollate_batch,
+)
+
+# The success thresholds live in GOLF/utils/evaluation_utils.py, next to the
+# training-side stats that score the same thing, with the reasoning for the
+# per-atom rule and the two scales.
+
+
+def _pct_within(result, natoms_by_id, threshold_ev_per_atom) -> Optional[float]:
+    """Percent of optimisations landing within a per-atom threshold of the optimum.
+
+    A diverged optimisation counts as a failure whatever its final distance
+    reads. On divergence the caller records the *initial* distance to the
+    optimum, on the convention that the run may as well have stayed where it
+    started -- and for MPTrj that is usually ~0, because the frame already sits
+    at its relaxed structure (median 1 meV/atom away). Scoring that as a success
+    would report "the dataset frame was already relaxed" rather than anything the
+    policy did: it is what made a batch read 87.8% diverged and 63.4% successful
+    at the same time.
+
+    None when nothing can be judged -- no conformation reached a DFT result with
+    both an optimal energy and a known atom count.
+    """
+    verdicts = [
+        (not metrics.get("optimization_diverged", False))
+        and metrics["delta_final_optimal_dft_energy"] / natoms_by_id[conformation_id]
+        < threshold_ev_per_atom
+        for conformation_id, metrics in result.items()
+        if "delta_final_optimal_dft_energy" in metrics
+        and natoms_by_id.get(conformation_id)
+        # Only frames with something to recover: one starting at or below its
+        # reference would score a success for standing still.
+        and has_optimisation_headroom(
+            metrics.get("delta_initial_optimal_dft_energy"),
+            natoms_by_id[conformation_id],
+            "ev",
+        )
+    ]
+    if not verdicts:
+        return None
+    return float(sum(verdicts)) / len(verdicts) * 100
+
+
+def _is_ev_pipeline(env) -> bool:
+    """Materials envs (MPTrj via aselmdb) are eV; the molecular ones are Hartree.
+
+    Keyed on the env class rather than a config flag because the unit is a
+    property of the dataset the env wraps, and the two pipelines share almost
+    everything else.
+    """
+    return isinstance(env, AseLmdbMixin) or isinstance(
+        getattr(env, "env", None), AseLmdbMixin
+    )
 
 
 def _delta_to_optimal(state, env, index: int) -> Optional[float]:
@@ -13,8 +71,10 @@ def _delta_to_optimal(state, env, index: int) -> Optional[float]:
 
     The molecular LMDBs store an ``optimal_energy`` per conformation, which is
     what "how much of the available energy did the policy recover" is measured
-    against. Materials datasets (MPTrj via aselmdb) have no such reference, so
-    every metric derived from it is undefined there and is skipped rather than
+    against. For materials it is the relaxed structure's energy, which reaches
+    the env as ``final_energy`` on the aselmdb row (see
+    scripts/utils/add_final_energies.py). A dataset that carries neither leaves
+    every metric derived from it undefined, and those are skipped rather than
     crashing the evaluation.
     """
     optimal_energy = getattr(env, "optimal_energy", None)
@@ -47,7 +107,12 @@ def evaluate_during_training(
         Dictionary of evaluation metrics including energy improvements and success rates
     """
     evaluation_start = time.perf_counter()
+    ev_pipeline = _is_ev_pipeline(env)
     result = defaultdict(dict)
+    # Kept beside `result` rather than inside it: everything in `result` is
+    # averaged into the reported metrics at the end, and an "eval/natoms" mean
+    # is not a metric anyone asked for.
+    natoms_by_id = {}
     if eval_episodes is None:
         eval_episodes = env.dft_queue_size
     else:
@@ -166,8 +231,11 @@ def evaluate_during_training(
                 mean_episode_len = sum(episode_lengths) / len(episode_lengths)
                 print(f"Mean episode length: {mean_episode_len:.2f}")
 
-            _, energies, initial_energies, conformation_ids = genuine_oracle.get_data(
-                eval=True
+            # The observations come back alongside the energies, so the atom
+            # count used to normalise a delta is read off the same object that
+            # produced it rather than looked up again and risked going stale.
+            observations, energies, initial_energies, conformation_ids = (
+                genuine_oracle.get_data(eval=True)
             )
             for i, conformation_id in enumerate(conformation_ids):
                 # Drop conformations whose DFT calculation failed (did not converge or
@@ -176,20 +244,38 @@ def evaluate_during_training(
                 # conformations that did converge.
                 if energies[i] is None:
                     continue
-                # Handle unsuccessful optimizations (energy increased instead of decreased)
+                natoms_by_id[conformation_id] = int(observations[i].pos.shape[0])
+                # Handle unsuccessful optimizations (energy increased instead of
+                # decreased). This compares the oracle's energy for the final
+                # geometry against the dataset's label for the initial one, so it
+                # is only meaningful while the two are the same level of theory.
+                # For materials that took fixing the PAW release the oracle runs
+                # (see the Oracle settings notes): with the wrong one the two
+                # differed by up to 0.35 eV/atom and this metric largely measured
+                # that instead of the policy. Both sides are referenced with the
+                # same per-element table, so the scales match as well.
+                #
                 # None when the dataset carries no optimal_energy; the metrics
                 # that divide by it are then undefined and simply not reported.
                 delta_to_optimal = result[conformation_id].get(
                     "delta_initial_optimal_dft_energy"
                 )
+                # The ratio below divides by this gap, which for a materials frame
+                # can be zero or negative; the differences are fine either way.
+                headroom = has_optimisation_headroom(
+                    delta_to_optimal,
+                    natoms_by_id.get(conformation_id),
+                    "ev" if ev_pipeline else "hartree",
+                )
                 if energies[i] > initial_energies[i]:
                     result[conformation_id]["optimization_diverged"] = True
                     result[conformation_id]["delta_initial_final_dft_energy"] = 0.0
                     if delta_to_optimal is not None:
-                        result[conformation_id]["dft_pct_of_minimized_energy"] = 0.0
                         result[conformation_id]["delta_final_optimal_dft_energy"] = (
                             delta_to_optimal
                         )
+                    if headroom:
+                        result[conformation_id]["dft_pct_of_minimized_energy"] = 0.0
                     if isinstance(surrogate_oracle, RdkitOracle):
                         result[conformation_id]["rdkit_pct_of_minimized_energy"] = 0.0
                 else:
@@ -198,15 +284,16 @@ def evaluate_during_training(
                         initial_energies[i] - energies[i]
                     )
                     if delta_to_optimal is not None:
-                        result[conformation_id]["dft_pct_of_minimized_energy"] = (
-                            result[conformation_id]["delta_initial_final_dft_energy"]
-                            / delta_to_optimal
-                        ) * 100
                         # The difference between the optimal energy and the final energy
                         result[conformation_id]["delta_final_optimal_dft_energy"] = (
                             delta_to_optimal
                             - result[conformation_id]["delta_initial_final_dft_energy"]
                         )
+                    if headroom:
+                        result[conformation_id]["dft_pct_of_minimized_energy"] = (
+                            result[conformation_id]["delta_initial_final_dft_energy"]
+                            / delta_to_optimal
+                        ) * 100
                     # if isinstance(surrogate_oracle, RdkitOracle):
                     #     result[conformation_id]["rdkit_pct_of_minimized_energy"] = (
                     #         result[conformation_id][
@@ -240,17 +327,31 @@ def evaluate_during_training(
 
     # Count successful optimizations (where final energy is within 1 kcal/mol of
     # the optimal energy). Only defined when the dataset supplies an optimal
-    # energy -- and note the threshold is in Hartree, so this metric belongs to
-    # the molecular pipeline.
-    with_optimal = [v for v in result.values() if "delta_final_optimal_dft_energy" in v]
-    if with_optimal:
-        final_results["eval/pct_successes"] = (
-            float(
-                sum(v["delta_final_optimal_dft_energy"] < KCAL2HARTREE for v in with_optimal)
+    # energy: the molecular LMDBs always do, an aselmdb only once
+    # scripts/utils/add_final_energies.py has added `final_energy` to it.
+    if _is_ev_pipeline(env):
+        # Materials: both bars are per atom, for the reasons above. Anything
+        # whose atom count never arrived is left out rather than scored against
+        # a threshold it cannot be compared with.
+        for name, threshold in (
+            ("eval/pct_successes", EV_PER_ATOM_SUCCESS_THRESHOLD),
+            ("eval/pct_successes_thermal", EV_PER_ATOM_THERMAL_THRESHOLD),
+        ):
+            pct = _pct_within(result, natoms_by_id, threshold)
+            if pct is not None:
+                final_results[name] = pct
+    else:
+        # Molecular: 1 kcal/mol for the whole system. No thermal counterpart --
+        # per-atom is not how this pipeline's accuracy is quoted.
+        deltas = [
+            v["delta_final_optimal_dft_energy"]
+            for v in result.values()
+            if "delta_final_optimal_dft_energy" in v
+        ]
+        if deltas:
+            final_results["eval/pct_successes"] = (
+                float(sum(d < KCAL2HARTREE for d in deltas)) / len(deltas) * 100
             )
-            / len(with_optimal)
-            * 100
-        )
 
     # Get all metric keys from the first item (all results should have the same keys).
     # Skip aggregation entirely when no conformation produced a valid DFT result
