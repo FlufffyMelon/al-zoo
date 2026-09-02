@@ -66,6 +66,30 @@ def setup_logging(component_name, verbose=False, log_dir="logs", log_file=None):
     return logger
 
 
+# A worker result is (conformation_id, step, energy, forces), optionally
+# followed by a stress. Both arities are in circulation at once, so nothing may
+# unpack one with a fixed arity.
+RESULT_ARITY = 4
+
+
+def unpack_result(result):
+    """``(conformation_id, step, energy, forces, stress)`` from a worker result.
+
+    The VASP worker returns a stress as a fifth element (3x3, eV/Angstrom^3);
+    the psi4 worker returns a 4-tuple, because a molecule in vacuum has none,
+    and so does ``dft_client`` when a calculation crashes or times out before
+    the worker writes a result at all. A fixed ``a, b, c, d = result`` therefore
+    breaks on one path or the other -- and would keep breaking during a rollout,
+    when some hosts run the new worker and some the old.
+
+    Pads instead: callers with no use for stress ignore the last field, and
+    callers that want it get None where the worker produced none.
+    """
+    conformation_id, step, energy, forces = result[:RESULT_ARITY]
+    stress = result[RESULT_ARITY] if len(result) > RESULT_ARITY else None
+    return conformation_id, step, energy, forces, stress
+
+
 def get_time():
     """Get current time in HH:MM:SS format."""
     return datetime.now().strftime("%H:%M:%S")

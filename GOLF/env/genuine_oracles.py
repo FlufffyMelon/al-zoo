@@ -5,6 +5,7 @@ import numpy as np
 import redis
 import torch
 from distributed_dft.golf_client import add_task, get_result
+from distributed_dft.utils import unpack_result
 from GOLF.env.basic_env import BasicEnv
 from tqdm import tqdm
 
@@ -54,7 +55,15 @@ class DFTOracle:
 
         # Check for force shape mismatches
         valid_results = []
-        for conformation_id, energy, force, obs, initial_energy, env_step in results:
+        for (
+            conformation_id,
+            energy,
+            force,
+            stress,
+            obs,
+            initial_energy,
+            env_step,
+        ) in results:
             if force is not None:
                 force_tensor = torch.tensor(force, dtype=torch.float)
                 if force_tensor.size() != obs.pos.size():
@@ -67,7 +76,38 @@ class DFTOracle:
                     obs.energy = torch.tensor([energy], dtype=torch.float)
                     obs.forces = torch.tensor(force, dtype=torch.float)
                     obs.env_step = torch.tensor([env_step], dtype=torch.long)
+                    if stress is not None:
+                        # [1, 9] so PyG batching yields [batch_size, 9], the
+                        # shape both AseLmdbDataset emits and the model's stress
+                        # head predicts. eV/Angstrom^3, ASE's sign convention,
+                        # straight from the worker; element references are
+                        # per-element energy constants and do not touch a
+                        # stress. reshape, not view: ASE builds the 3x3 from the
+                        # Voigt form and it is not contiguous.
+                        obs.stress = torch.tensor(
+                            np.asarray(stress, dtype=float).reshape(1, 9),
+                            dtype=torch.float,
+                        )
             valid_results.append((conformation_id, energy, obs, force, initial_energy))
+
+        # Stress is optional -- the psi4 worker has none to give and the VASP one
+        # can be run with VASP_STRESS=0 -- but a replay buffer that mixes
+        # conformations with and without it fails much later and far away, as a
+        # shape error on batch.stress inside the stress loss. Say it here, where
+        # the cause (a half-finished worker rollout, most likely) is still in
+        # view.
+        labelled = [res for res in valid_results if res[1] is not None]
+        with_stress = [
+            res for res in labelled if getattr(res[2], "stress", None) is not None
+        ]
+        if 0 < len(with_stress) < len(labelled):
+            print(
+                f"Only {len(with_stress)}/{len(labelled)} labelled conformations "
+                "came back with a stress. Mixing them in the replay buffer will "
+                "break any stress loss; check that every worker runs the same "
+                "vasp_worker.py and the same VASP_STRESS setting.",
+                flush=True,
+            )
 
         # In non-eval mode, filter out failed calculations (None energies) or force shape mismatches
         if not eval:
@@ -108,7 +148,7 @@ class DFTOracle:
                     obs = task["obs"]
                     initial_energy = task["initial_energy"]
                     env_step = task["env_step"]
-                    conformation_id, _, energy, force = result
+                    conformation_id, _, energy, force, stress = unpack_result(result)
                     if energy is None:
                         print(
                             f"DFT did not converge for molecule with id: {conformation_id}",
@@ -118,7 +158,15 @@ class DFTOracle:
                         # Subtract atomization energy
                         energy = energy - float(self.atomrefs[obs.z].sum())
                     results.append(
-                        (conformation_id, energy, force, obs, initial_energy, env_step)
+                        (
+                            conformation_id,
+                            energy,
+                            force,
+                            stress,
+                            obs,
+                            initial_energy,
+                            env_step,
+                        )
                     )
 
                 if result is None and delta_time > self.wait_data_timeout:

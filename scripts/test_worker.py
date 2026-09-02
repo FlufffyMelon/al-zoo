@@ -15,6 +15,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from distributed_dft.golf_client import add_task, get_result
+from distributed_dft.utils import unpack_result
 
 
 def make_ethanol_task(conf_id):
@@ -68,7 +69,7 @@ def main():
             if result is None:
                 continue
             elapsed = time.time() - pending.pop(task_id)
-            conf_id, step, energy, forces = result
+            conf_id, step, energy, forces, _ = unpack_result(result)
             if energy is not None:
                 done.append((conf_id, elapsed, energy))
                 print(f"  [OK]   conf={conf_id:4d}  {elapsed:6.1f}s  energy={energy:.8f}")

@@ -16,7 +16,7 @@ from typing import Optional, Tuple, Any
 import redis
 
 # Import task definitions and utilities
-from distributed_dft.utils import setup_logging, str_to_bool
+from distributed_dft.utils import setup_logging, str_to_bool, unpack_result
 
 # Create a logger for this module
 logger = logging.getLogger("dft_client")
@@ -88,8 +88,11 @@ def run_dft_worker(
         client_id: Optional client identifier to use in generated filenames
 
     Returns:
-        A tuple containing (conformation_id, step, energy, forces) where energy and forces
-        may be None if the calculation did not converge
+        Whatever the worker wrote: (conformation_id, step, energy, forces), with
+        the VASP worker appending a stress (3x3, eV/Angstrom^3) as a fifth
+        element. Energy and forces are None if the calculation did not converge,
+        and this is the 4-element form when the worker never got that far.
+        Unpack with distributed_dft.utils.unpack_result rather than by arity.
     """
     conformation_id, step, pyg_data_dict = task
 
@@ -188,7 +191,7 @@ def run_dft_worker(
                 result = pickle.load(file_obj)
 
             # Log results at appropriate levels
-            conf_id, stp, energy, gradient = result
+            conf_id, stp, energy, gradient, _ = unpack_result(result)
             elapsed_time = time.time() - start_time
             logger.info(
                 f"Task {conf_id} (step={stp}) completed in {elapsed_time:.2f} seconds"
@@ -284,7 +287,7 @@ def store_result(redis_conn, task_id: str, result: Tuple) -> None:
     result_key = f"result:{task_id}"
 
     # Determine status based on result content
-    _, _, energy, _ = result
+    _, _, energy, _, _ = unpack_result(result)
     status = "complete" if energy is not None else "failed"
     mapping = {
         "data": pickle.dumps(result),
@@ -299,7 +302,7 @@ def store_result(redis_conn, task_id: str, result: Tuple) -> None:
     # check if the result_key exists in redis database
     if redis_conn.exists(result_key):
         data = redis_conn.hget(result_key, "data")
-        energy = pickle.loads(data)[2]
+        energy = unpack_result(pickle.loads(data))[2]
         logger.info(f"Result for task {task_id} exists. The energy is {energy}")
     else:
         logger.info(f"Could not store result for task {task_id}")
