@@ -18,6 +18,7 @@ Two details matter for the numbers to mean anything:
   optimizer.
 """
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -29,13 +30,66 @@ from GOLF.data.element_references import resolve_element_references
 from GOLF.utils.training_utils import load_checkpoint_with_remapping
 
 
+def compose_model_config(model_config, _seen: Optional[set] = None):
+    """Load a model yaml, resolving the ``defaults:`` list it may carry.
+
+    ``OmegaConf.load`` reads one file and stops there. Hydra's ``defaults:``
+    list is composed by hydra, not by OmegaConf, so a config written as a set of
+    overrides on top of another -- ``equiformer_v3_mve_stress.yaml`` inherits
+    every architecture hyperparameter from ``equiformer_v3_mve.yaml`` -- loads
+    as a fragment with no ``_target_`` in it, and ``instantiate`` then returns
+    the DictConfig itself rather than a model. That failure surfaces much later
+    as ``Missing key state_dict``.
+
+    Only the form these model configs use is understood: a list of sibling
+    config names plus ``_self_``, merged in order. Anything with hydra's group,
+    package or override syntax raises rather than being silently dropped, since
+    dropping a default here means quietly building the wrong architecture.
+    """
+    from omegaconf import OmegaConf
+
+    path = Path(model_config).resolve()
+    _seen = set() if _seen is None else _seen
+    if path in _seen:
+        raise ValueError(f"circular defaults list through {path}")
+    _seen = _seen | {path}
+
+    cfg = OmegaConf.load(str(path))
+    defaults = cfg.pop("defaults", None)
+    if defaults is None:
+        return cfg
+
+    merged = OmegaConf.create({})
+    has_self = False
+    for entry in defaults:
+        if entry == "_self_":
+            merged = OmegaConf.merge(merged, cfg)
+            has_self = True
+            continue
+        if not isinstance(entry, str) or any(c in entry for c in "/@:"):
+            raise ValueError(
+                f"{path.name} has a defaults entry {entry!r} that this loader "
+                "does not compose (only sibling config names and '_self_' are "
+                "supported). Pass an already-composed model yaml instead."
+            )
+        merged = OmegaConf.merge(
+            merged, compose_model_config(path.parent / f"{entry}.yaml", _seen)
+        )
+    if not has_self:
+        # Hydra 1.1+ appends _self_ last when it is not listed.
+        merged = OmegaConf.merge(merged, cfg)
+    return merged
+
+
 def load_mve_model(model_config, checkpoint_path: str, device: str = "cuda"):
     """Rebuild an MVE potential from a hydra model config plus GOLF weights.
 
     Args:
         model_config: Path to a hydra model yaml (e.g.
             ``configs/model/equiformer_v3_mve.yaml``), or an already-instantiated
-            ``nn.Module``.
+            ``nn.Module``. A config carrying a ``defaults:`` list is composed
+            against its siblings, which is how the stress variant gets the
+            architecture it only overrides.
         checkpoint_path: A ``*_nnp`` file written by ``GOLFTrainer.light_save``.
             Its keys carry the actor's ``nnp.`` prefix, which is stripped on load.
         device: Torch device string.
@@ -44,9 +98,13 @@ def load_mve_model(model_config, checkpoint_path: str, device: str = "cuda"):
         model = model_config
     else:
         from hydra.utils import instantiate
-        from omegaconf import OmegaConf
 
-        cfg = OmegaConf.load(str(model_config))
+        cfg = compose_model_config(model_config)
+        if "_target_" not in cfg:
+            raise ValueError(
+                f"{model_config} composes to a config with no _target_, so there "
+                "is no architecture to build."
+            )
         model = instantiate(cfg)
 
     load_checkpoint_with_remapping(model, checkpoint_path, map_location=device)
