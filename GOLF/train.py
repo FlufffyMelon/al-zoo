@@ -18,6 +18,7 @@ from GOLF.data.GOLF_dataset import GOLFDataset
 from GOLF.uncertainty.surrogate_oracles import NeuralOracle, RdkitOracle
 from GOLF.logger import Logger
 from GOLF.utils import load_checkpoint_with_remapping
+from GOLF.utils.dens import DeNSParams, corrupt_batch
 from GOLF.utils.schedulers import is_resettable_scheduler, is_resettable_scheduler_class
 
 
@@ -95,6 +96,7 @@ class GOLFTrainer:
         amp_dtype: str = "float16",
         stress_loss: Optional[torch.nn.Module] = None,
         stress_loss_coef: float = 0.0,
+        dens: Optional[Dict[str, float]] = None,
     ) -> None:
         """
         Args:
@@ -126,6 +128,12 @@ class GOLFTrainer:
                 with ``regress_stress=True`` and a dataset that carries a
                 ``stress`` field; both are checked on the first batch.
             stress_loss_coef (float): Coefficient for the stress loss.
+            dens (dict, optional): DeNS (Denoising Non-Equilibrium Structures)
+                settings -- ``prob``, ``std``, ``corrupt_ratio``,
+                ``strict_max_ratio``, ``coefficient``; see
+                ``GOLF.utils.dens.DeNSParams`` for their meaning and defaults.
+                None (the default) turns it off, which every existing config
+                does. Setting it requires a model built with ``use_dens=True``.
         """
         self.local_rank = int(os.environ["LOCAL_RANK"])
         self.world_size = dist.get_world_size()
@@ -204,6 +212,25 @@ class GOLFTrainer:
                 "a stress_loss was configured but the model does not regress "
                 "stress. Set model.regress_stress=true, or drop "
                 "trainer.stress_loss."
+            )
+
+        # DictConfig from hydra is a Mapping; dict() makes it plain for the
+        # frozen dataclass.
+        self.dens = None if dens is None else DeNSParams(**dict(dens))
+        model_has_dens = bool(_find_model_flag(nnp, "use_dens"))
+        if self.dens is not None and not model_has_dens:
+            raise ValueError(
+                "trainer.dens was configured but the model has no DeNS modules. "
+                "Set model.use_dens=true, or drop trainer.dens."
+            )
+        if self.dens is None and model_has_dens and self.local_rank == 0:
+            # Legitimate (fine-tuning a DeNS-pretrained model without it), but
+            # the modules then run every train step for nothing, and decoupled
+            # weight decay keeps shrinking their weights with no gradient
+            # pulling back.
+            print(
+                "[GOLFTrainer] model.use_dens=true but trainer.dens is not set: "
+                "the DeNS modules run with nothing to denoise."
             )
         self.batch_size = batch_size
         self.clip_value = clip_value
@@ -325,6 +352,18 @@ class GOLFTrainer:
         """Forward pass and backward for a single (micro-)batch."""
         metrics = {}
 
+        # DeNS: with probability dens.prob, move some atoms and ask the model to
+        # recover the displacement. corrupt_batch returns a copy, so the
+        # caller's batch -- which update() later hands to _reduce_and_log, and
+        # which in the AL loop may belong to a replay buffer -- keeps its clean
+        # geometry. The draw is per rank; the model runs the DeNS modules on
+        # every train step regardless, so DDP sees the same parameters used on
+        # every rank either way.
+        dens_active = False
+        if self.dens is not None and torch.rand(()).item() < self.dens.prob:
+            batch = corrupt_batch(batch, self.dens)
+            dens_active = batch.denoising_pos_forward
+
         # Mixed precision covers the forward and the loss only; the backward
         # runs outside autocast, as autocast requires.
         with torch.autocast(
@@ -350,24 +389,69 @@ class GOLFTrainer:
             energy_loss_value = self.energy_loss(
                 predicted_energy, batch.energy, batch.batch, **additional_energy_outputs
             )
-            force_loss_value = self.force_loss(
-                predicted_forces, batch.forces, batch.batch, **additional_force_outputs
-            )
-
-            total_loss = (
-                self.force_loss_coef * force_loss_value
-                + self.energy_loss_coef * energy_loss_value
-            )
+            if dens_active:
+                # A corrupted batch is scored by _dens_hybrid_loss below, not by
+                # the force loss. The force loss still runs -- on the clean atoms
+                # (strict_max_ratio < 1 guarantees every structure keeps one) and
+                # without gradient -- because it all-reduces, so every rank must
+                # call it every step, and because train/force_loss should stay
+                # one quantity whether or not the step was corrupted.
+                keep = ~batch.noise_mask
+                with torch.no_grad():
+                    force_loss_value = self.force_loss(
+                        predicted_forces[keep],
+                        batch.forces[keep],
+                        batch.batch[keep],
+                        **{k: v[keep] for k, v in additional_force_outputs.items()},
+                    )
+                total_loss = self.energy_loss_coef * energy_loss_value
+                # The variance head is not scored on a corrupted batch, but DDP
+                # needs every parameter in the graph on every rank on every
+                # step. A zero-weighted term puts it there with an exactly zero
+                # gradient.
+                for extra in additional_force_outputs.values():
+                    total_loss = total_loss + 0.0 * extra.sum()
+            else:
+                force_loss_value = self.force_loss(
+                    predicted_forces, batch.forces, batch.batch, **additional_force_outputs
+                )
+                total_loss = (
+                    self.force_loss_coef * force_loss_value
+                    + self.energy_loss_coef * energy_loss_value
+                )
 
             stress_loss_value = None
             if self.stress_loss is not None:
                 predicted_stress = self._require_stress(output, batch)
+                stress_target = batch.stress.view(predicted_stress.shape)
+                if dens_active:
+                    # Moving atoms changes the stress and the label is the clean
+                    # structure's, so upstream drops it on corrupted structures.
+                    # Targeting the detached prediction there zeroes both the
+                    # term and its gradient while keeping the number of
+                    # structures the loss is averaged over -- a count DDPLoss
+                    # all-reduces, which would otherwise go to zero on a batch
+                    # with every structure corrupted.
+                    stress_target = torch.where(
+                        batch.dens_batch_mask.view(-1, 1),
+                        predicted_stress.detach().to(stress_target.dtype),
+                        stress_target,
+                    )
                 stress_loss_value = self.stress_loss(
                     predicted_stress,
-                    batch.stress.view(predicted_stress.shape),
+                    stress_target,
                     batch.batch,
                 )
                 total_loss = total_loss + self.stress_loss_coef * stress_loss_value
+
+            dens_loss_value = dens_force_loss_value = None
+            if self.dens is not None:
+                # Called on every step, corrupted or not: it all-reduces, and a
+                # rank that skipped it would hang the ones that did not.
+                hybrid, dens_loss_value, dens_force_loss_value = self._dens_hybrid_loss(
+                    predicted_forces, batch, dens_active
+                )
+                total_loss = total_loss + hybrid
 
         # Backprop. Scale so the accumulated gradient equals the mean over the
         # whole effective batch rather than its sum. zero_grad happens after the
@@ -381,7 +465,70 @@ class GOLFTrainer:
         metrics["_force_loss"] = force_loss_value.float()
         if stress_loss_value is not None:
             metrics["_stress_loss"] = stress_loss_value.float()
+        if dens_loss_value is not None:
+            metrics["_dens_loss"] = dens_loss_value.detach().float()
+            metrics["_dens_force_loss"] = dens_force_loss_value.detach().float()
+            # _reduce_and_log receives update()'s clean batch, not the corrupted
+            # copy, so it needs to be told which atoms' outputs are noise.
+            metrics["_dens_noise_mask"] = batch.noise_mask if dens_active else None
         return metrics, output, total_loss.float()
+
+    def _dens_hybrid_loss(self, predicted_forces: torch.Tensor, batch: Batch, active: bool):
+        """Upstream's DeNS loss for a corrupted batch; zero on a clean one.
+
+        Ports ``compute_atomwise_denoising_pos_and_force_hybrid_loss``: one L2
+        error per atom -- the denoising error ``|pred - noise/std|`` on corrupted
+        atoms, the force error ``|pred - F|`` on clean ones -- weighted by
+        ``dens.coefficient`` and ``dens.force_coefficient`` respectively and
+        averaged over every atom on every rank.
+
+        Why a corrupted batch's clean atoms are not scored by the trainer's own
+        force loss. Their labels are the clean structure's forces, but their
+        neighbours have moved, so the labels are off by whatever that movement
+        changed. An L2 error, whose gradient has unit magnitude per atom, barely
+        notices; that is how upstream scores them. A Gaussian NLL does: measured
+        on MPTrj with the epoch-70 stress checkpoint, moving 49% of atoms by
+        0.025 A raises the clean atoms' force residual 45% but their r^2/sigma^2
+        3x, and the NLL's trunk gradient 7.3x -- the random force encoding
+        accounts for none of it (atoms unmoved, encoding on: 1.1x). That breaks
+        the loss balance on every corrupted step, and it trains the variance
+        head to report a label mismatch it cannot observe as uncertainty, which
+        is what the AL loop acquires on. So on corrupted steps the variance head
+        is left out, and it is calibrated only on labels that match the geometry.
+
+        Returns ``(loss, denoising_mae, force_mae)``: the hybrid term for the
+        total loss, and its two parts unweighted for logging (each averaged over
+        its own atoms). Counts are all-reduced and clamped, as in
+        DDPLoss._ddp_mean except that a step with nothing corrupted anywhere
+        gives 0 rather than 0/0.
+        """
+        dtype = predicted_forces.dtype
+        if active:
+            mask = batch.noise_mask
+            target = torch.where(
+                mask.view(-1, 1), batch.noise_vec / self.dens.std, batch.forces
+            ).to(dtype)
+            per_atom = torch.linalg.vector_norm(predicted_forces - target, dim=-1)
+            weight = torch.where(
+                mask,
+                torch.full_like(per_atom, self.dens.coefficient),
+                torch.full_like(per_atom, self.dens.force_coefficient),
+            )
+            weighted_sum = (per_atom * weight).sum()
+            sums = torch.stack([per_atom[mask].sum(), per_atom[~mask].sum()]).detach()
+            counts = [per_atom.numel(), int(mask.sum()), int((~mask).sum())]
+        else:
+            weighted_sum = predicted_forces.new_zeros(())
+            sums = predicted_forces.new_zeros(2)
+            counts = [0, 0, 0]
+
+        counts = torch.tensor(counts, device=predicted_forces.device, dtype=torch.float)
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        counts = counts.clamp(min=1.0)
+        loss = weighted_sum * self.world_size / counts[0]
+        denoising_mae = sums[0] * self.world_size / counts[1]
+        force_mae = sums[1] * self.world_size / counts[2]
+        return loss, denoising_mae, force_mae
 
     @staticmethod
     def _require_stress(output: Dict, batch: Batch) -> torch.Tensor:
@@ -418,11 +565,23 @@ class GOLFTrainer:
         energy_loss_value = metrics.pop("_energy_loss")
         force_loss_value = metrics.pop("_force_loss")
         stress_loss_value = metrics.pop("_stress_loss", None)
+        dens_loss_value = metrics.pop("_dens_loss", None)
+        dens_force_loss_value = metrics.pop("_dens_force_loss", None)
+        dens_noise_mask = metrics.pop("_dens_noise_mask", None)
+        # Atoms whose forces output really is a force prediction. On a DeNS step
+        # the rest carry predicted noise, and scoring those against force labels
+        # would put a meaningless number into train/force_loss_MAE.
+        clean_atoms = None if dens_noise_mask is None else ~dens_noise_mask
 
         # Distributed metric reduction
         with torch.no_grad():
             energy_mae_value = l1_loss(predicted_energy, batch.energy, reduction="mean")
-            force_mae_value = l1_loss(predicted_forces, batch.forces, reduction="mean")
+            if clean_atoms is None:
+                force_mae_value = l1_loss(predicted_forces, batch.forces, reduction="mean")
+            else:
+                force_mae_value = l1_loss(
+                    predicted_forces[clean_atoms], batch.forces[clean_atoms], reduction="mean"
+                )
             reduced = [
                 total_loss,
                 energy_loss_value,
@@ -439,6 +598,13 @@ class GOLFTrainer:
                     reduction="mean",
                 )
                 reduced += [stress_loss_value, stress_mae_value]
+            if self.dens is not None:
+                # Always appended when DeNS is configured, corrupted or not, so
+                # every rank all-reduces the same number of tensors.
+                dens_active_value = torch.tensor(
+                    float(dens_noise_mask is not None), device=self.local_rank
+                )
+                reduced += [dens_loss_value, dens_force_loss_value, dens_active_value]
             for t in reduced:
                 dist.all_reduce(t, op=dist.ReduceOp.SUM)
 
@@ -451,7 +617,8 @@ class GOLFTrainer:
             if "forces_variance" in output.keys():
                 # Ensure forces_variance is on the correct device
                 # forces_variance = output["forces_variance"].to(self.local_rank)
-                forces_variance = output["forces_variance"].mean()
+                fv = output["forces_variance"]
+                forces_variance = (fv if clean_atoms is None else fv[clean_atoms]).mean()
                 dist.all_reduce(forces_variance, op=dist.ReduceOp.SUM)
 
             # Reduce Deep Evidential parameters
@@ -478,6 +645,19 @@ class GOLFTrainer:
             metrics["train/stress_loss_MAE"] = (
                 stress_mae_value.item() / self.world_size
             )
+        if self.dens is not None:
+            # dens_loss: mean |pred - noise/std| over corrupted atoms, in units
+            # of the noise std. dens_force_loss: mean |pred - F| over the clean
+            # atoms of corrupted batches, eV/A. Both are 0 on a step where no
+            # rank corrupted anything, and dens_active is the fraction of ranks
+            # that did -- a running average of either mixes in those zeros, so
+            # read them together with dens_active. train/force_loss stays the
+            # trainer's own force loss on every step.
+            metrics["train/dens_loss"] = dens_loss_value.item() / self.world_size
+            metrics["train/dens_force_loss"] = (
+                dens_force_loss_value.item() / self.world_size
+            )
+            metrics["train/dens_active"] = dens_active_value.item() / self.world_size
         metrics["grad_norm"] = grad_norm.item() / self.world_size
         metrics["lr"] = self.optimizer.param_groups[0]["lr"]
         if self.scaler.is_enabled():

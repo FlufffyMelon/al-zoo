@@ -1,0 +1,23 @@
+# EquiformerV3 MVE with a stress head and DeNS modules.
+#
+# Everything is inherited from equiformer_v3_mve_stress.yaml, which inherits the
+# architecture from equiformer_v3_mve.yaml; this adds only the two DeNS modules
+# (GOLF.models.equiformer_v3_mve.EquiformerV3MVE._build_dens):
+#
+#   force_embedding  SO3Linear(1 -> num_channels): the label force of each
+#                    corrupted atom, as spherical harmonics scaled by |F|/sqrt3,
+#                    added to its input features.
+#   dens_block       a second force head, same construction as force_block,
+#                    predicting the noise in units of its std.
+#
+# 33 extra tensors. They run on every training step, including clean ones (DDP
+# needs every parameter used on every rank), which costs one extra attention
+# block per step; in eval mode they are skipped, so inference is unaffected.
+#
+# Only meaningful with a trainer that sets `dens`. For evaluation, prefer the
+# non-DeNS config: a DeNS checkpoint loads into it with the DeNS tensors ignored.
+defaults:
+  - equiformer_v3_mve_stress
+  - _self_
+
+use_dens: true

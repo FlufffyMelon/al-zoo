@@ -1,0 +1,30 @@
+job_type: train_baseline
+
+# MPTrj pretraining: parity loss balance plus DeNS.
+#
+# Exactly train_baseline_equiformer_v3_mve_stress_parity.yaml with DeNS turned
+# on -- model.use_dens and trainer.dens, nothing else -- so the two form a
+# controlled comparison for what DeNS adds. That is the second of the two
+# differences from upstream's plain EquiformerV3 that the Matbench-Discovery
+# comparison pointed at (the first, the loss balance, is the parity config).
+# Still different from upstream: effective batch 256 vs 512.
+#
+#   cd scripts/training
+#   ./run.sh 0,1,2,3 train_baseline_equiformer_v3_mve_stress_parity_dens.yaml \
+#       load_baseline=<...>/full_cp_epoch_70_nnp
+#
+# Warm-starting from a checkpoint without DeNS loads everything but the 33 DeNS
+# tensors, which start from their initialisation. The run costs about one extra
+# attention block per step.
+#
+# To turn DeNS on for any other EquiformerV3 MVE run instead:
+#   model.use_dens=true +trainer.dens.prob=0.5 +trainer.dens.std=0.025 ...
+# (the `+` is needed on trainer configs that have no `dens` key).
+
+defaults:
+  - train_baseline_equiformer_v3_mve_stress
+  - override /trainer: equiformer_v3_mve_stress_parity_dens_trainer.yaml
+  - override /model: equiformer_v3_mve_stress_dens.yaml
+  - _self_
+
+exp_name: baseline_equiformer_v3_mve_stress_parity_dens_mptrj

@@ -489,6 +489,30 @@ class EquiformerV3_OC(torch.nn.Module, GraphModelMixin):
         return x_scalar, x
         
 
+    # DeNS hooks (Denoising Non-Equilibrium Structures). Both are identity here
+    # and return their input object untouched, so a model that does not
+    # override them is bit-identical to one without the call sites. The DeNS
+    # implementation lives in GOLF.models.equiformer_v3_mve.EquiformerV3MVE.
+    # Direct mode only: _forward_gradient has no call sites.
+    def _dens_encode_forces(self, x, data):
+        """Add the force encoding of corrupted atoms to the initial node features."""
+        return x
+
+    def _dens_mix_forces(
+        self,
+        forces,
+        x,
+        source_atomic_numbers,
+        target_atomic_numbers,
+        edge_distance,
+        edge_index,
+        edge_envelope_weight,
+        data,
+    ):
+        """Replace the force prediction with the denoising prediction on corrupted atoms."""
+        return forces
+
+
     def _forward_direct(self, data):
         self.batch_size = len(data.natoms)
         self.dtype = data.pos.dtype
@@ -513,6 +537,7 @@ class EquiformerV3_OC(torch.nn.Module, GraphModelMixin):
 
         edge_distance, edge_envelope_weight = self._forward_edge(edge_distance, edge_distance_vec)
         x = self._forward_embedding(atomic_numbers, edge_distance, edge_index, edge_envelope_weight)
+        x = self._dens_encode_forces(x, data)
         x_scalar, x = self._forward_blocks(
             x,
             source_atomic_numbers, 
@@ -544,7 +569,16 @@ class EquiformerV3_OC(torch.nn.Module, GraphModelMixin):
             )
             forces = forces.narrow(1, 1, 3)
             forces = forces.view(-1, 3)
-            outputs['forces'] = forces
+            outputs['forces'] = self._dens_mix_forces(
+                forces,
+                x,
+                source_atomic_numbers,
+                target_atomic_numbers,
+                edge_distance,
+                edge_index,
+                edge_envelope_weight,
+                data,
+            )
         
         # Stress Prediction
         if self.regress_stress:

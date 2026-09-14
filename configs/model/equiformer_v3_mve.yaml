@@ -66,3 +66,10 @@ avg_num_nodes: 1
 # MVE heads
 return_energy_variance: false
 return_force_variance: true
+
+# DeNS (Denoising Non-Equilibrium Structures) modules: a force encoding and a
+# second vector head. Off here; needs direct_prediction=true and a trainer with
+# `dens` set. See configs/model/equiformer_v3_mve_stress_dens.yaml. With it on,
+# a DeNS checkpoint still loads into this config for evaluation -- the extra
+# tensors are ignored -- and in eval mode the modules are skipped anyway.
+use_dens: false

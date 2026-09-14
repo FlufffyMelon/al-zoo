@@ -31,7 +31,9 @@ job_type: train_baseline
 # (upstream trains `equiformer_v3_dens` with denoising of non-equilibrium
 # structures, p 0.5 / std 0.025 / weight 10, which is supervision in exactly the
 # off-equilibrium region a relaxation traverses) and its effective batch of 512.
-# Expect this config to close part of the gap, not all of it.
+# Expect this config to close part of the gap, not all of it. DeNS is
+# train_baseline_equiformer_v3_mve_stress_parity_dens.yaml, which is this config
+# with it turned on and nothing else changed.
 #
 #   cd scripts/training
 #   ./run.sh 0,1,2,3 train_baseline_equiformer_v3_mve_stress_parity.yaml \

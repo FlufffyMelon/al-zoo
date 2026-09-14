@@ -79,6 +79,11 @@ force_loss_coef: 6.0
 # under-supervised. Raise it for a cold start.
 stress_loss_coef: 5.0
 
+# DeNS, off. configs/trainer/equiformer_v3_mve_stress_parity_dens_trainer.yaml
+# turns it on with upstream's recipe; GOLF.utils.dens.DeNSParams documents the
+# fields. Needs a model with use_dens=true.
+dens: null
+
 # The coefficients are ~20x larger than the ones they replace, so the same
 # gradient is ~20x bigger before clipping. clip_value 100 already bound during
 # the early steps of the 1e4-stress run; left at 100 it would bind on essentially

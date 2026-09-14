@@ -1,11 +1,16 @@
+import math
 from collections.abc import Sequence
 from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
+from e3nn import o3
 from torch_scatter import scatter
 
 from .equiformer_v3 import EquiformerV3_OC
+from .equiformer_v3.layer_norm import RMSNorm
+from .equiformer_v3.so3 import SO3Linear
+from .equiformer_v3.transformer_block import EquivariantGraphAttention
 
 
 def _to_plain_lists(kwargs: dict) -> dict:
@@ -66,6 +71,7 @@ class EquiformerV3MVE(EquiformerV3_OC):
         self,
         return_energy_variance: bool = False,
         return_force_variance: bool = True,
+        use_dens: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(**_to_plain_lists(kwargs))
@@ -77,6 +83,157 @@ class EquiformerV3MVE(EquiformerV3_OC):
             self.force_variance_nn = _variance_head(self.num_channels)
         if self.return_energy_variance:
             self.energy_variance_nn = _variance_head(self.num_channels)
+
+        self.use_dens = use_dens
+        if self.use_dens:
+            self._build_dens()
+
+    def _build_dens(self) -> None:
+        """DeNS modules, as upstream's ``EquiformerV3DeNS_OC`` builds them.
+
+        Denoising Non-Equilibrium Structures (Liao et al. 2024). Training
+        corrupts some atoms' positions with Gaussian noise and asks the model to
+        recover the noise. Plain denoising is only well posed at a minimum; off
+        equilibrium the displacement that returns a structure to "its" geometry
+        is ambiguous, so DeNS conditions on that geometry's forces: the label
+        forces of each corrupted atom are encoded and added to its input
+        features, and a second vector head predicts the noise. That supervises
+        the model in exactly the off-equilibrium neighbourhood a relaxation
+        traverses, which MPTrj frames alone do not.
+
+        Two modules, both mirroring upstream:
+
+        * ``force_embedding`` lifts a force into node-feature space: its
+          spherical harmonics, scaled by |F|/sqrt(3), through an SO3Linear.
+        * ``dens_block`` is a second force head, same construction as
+          ``force_block``, reading the same trunk features.
+
+        Direct mode only. Upstream also has a gradient-mode variant, but the
+        configs here (and the upstream recipe this ports) are direct; refusing
+        the combination is better than a half-supported path.
+        """
+        if not self.direct_prediction:
+            raise ValueError(
+                "use_dens=True needs direct_prediction=True: the denoising "
+                "prediction comes from a direct vector head, and the gradient-"
+                "mode forward has no DeNS path."
+            )
+        if not self.regress_forces:
+            raise ValueError("use_dens=True needs regress_forces=True.")
+
+        self.irreps_sh = o3.Irreps.spherical_harmonics(lmax=self.lmax, p=1)
+        self.force_embedding = SO3Linear(
+            in_features=1,
+            out_features=self.num_channels,
+            lmax=self.lmax,
+            bias=True,
+        )
+        # Constructed rather than deep-copied from force_block: the attention
+        # holds a reference to the model's shared SO3Rotation, whose Wigner
+        # matrices are set once per forward. A deepcopy would give dens_block a
+        # private rotation that is never set.
+        self.dens_block = EquivariantGraphAttention(
+            num_in_channels=self.num_channels,
+            num_hidden_channels=self.attn_hidden_channels,
+            num_heads=self.num_heads,
+            attn_alpha_channels=self.attn_alpha_channels,
+            attn_value_channels=self.attn_value_channels,
+            num_out_channels=1,
+            lmax=self.lmax,
+            mmax=self.mmax,
+            so3_rotation=self.so3_rotation,
+            grid_resolution_list=self.attn_grid_resolution_list,
+            max_num_elements=self.max_num_elements,
+            edge_channels_list=self.edge_channels_list,
+            use_atom_edge_embedding=self.use_atom_edge_embedding,
+            activation=("sep_s2" if not self.use_gate_force_head else "gate"),
+            use_attn_renorm=self.use_attn_renorm,
+            use_add_merge=self.use_add_merge,
+            use_rad_l_parametrization=self.use_rad_l_parametrization,
+            softcap=self.softcap,
+            eps=self.attn_eps,
+            alpha_drop=0.0,
+            attn_mask_rate=0.0,
+            attn_weights_drop=0.0,
+            value_drop=0.0,
+        )
+        if "rms_norm" in self.norm_type and self.dens_block.alpha_norm is not None:
+            del self.dens_block.alpha_norm
+            self.dens_block.alpha_norm = RMSNorm(self.attn_alpha_channels)
+
+        # The backbone applies _init_weights at the end of its own __init__,
+        # before these existed. Only the new modules: re-applying to the whole
+        # model would also reset the variance heads' biases.
+        self.force_embedding.apply(self._init_weights)
+        self.dens_block.apply(self._init_weights)
+
+    def _dens_noise_mask(self, data, num_atoms: int, device) -> torch.Tensor:
+        """Per-atom bool: which atoms were corrupted. All False off a DeNS batch."""
+        if bool(getattr(data, "denoising_pos_forward", False)):
+            return data.noise_mask.view(-1).to(torch.bool)
+        return torch.zeros(num_atoms, dtype=torch.bool, device=device)
+
+    def _dens_skip(self) -> bool:
+        """Whether the DeNS modules can be left out of this forward entirely.
+
+        Outside training no batch is corrupted, so both masks are all False and
+        the modules contribute exactly nothing -- running them would only cost
+        an extra attention block per call, which in an ASE relaxation is every
+        optimizer step of every structure.
+
+        In training they must run even on clean batches. Whether a batch is
+        corrupted is drawn per rank, and DDP requires every rank to produce a
+        gradient for every parameter on every step; a skipped module on one
+        rank hangs the all-reduce. So in train mode they always run, with their
+        contribution multiplied by an all-zero mask.
+        """
+        return (not self.use_dens) or (not self.training)
+
+    def _dens_encode_forces(self, x, data):
+        if self._dens_skip():
+            return x
+        num_atoms = data.pos.shape[0]
+        noise_mask = self._dens_noise_mask(data, num_atoms, x.device)
+        if bool(getattr(data, "denoising_pos_forward", False)):
+            force_data = data.forces
+        else:
+            force_data = torch.zeros((num_atoms, 3), dtype=data.pos.dtype, device=x.device)
+
+        force_sh = o3.spherical_harmonics(
+            l=self.irreps_sh, x=force_data, normalize=True, normalization="component"
+        )
+        force_norm = force_data.norm(dim=-1, keepdim=True) / math.sqrt(3.0)
+        embedding = (force_sh * force_norm).view(num_atoms, -1, 1)
+        embedding = self.force_embedding(embedding)
+        return x + embedding * noise_mask.view(-1, 1, 1)
+
+    def _dens_mix_forces(
+        self,
+        forces,
+        x,
+        source_atomic_numbers,
+        target_atomic_numbers,
+        edge_distance,
+        edge_index,
+        edge_envelope_weight,
+        data,
+    ):
+        if self._dens_skip():
+            return forces
+        denoising = self.dens_block(
+            x,
+            source_atomic_numbers,
+            target_atomic_numbers,
+            edge_distance,
+            edge_index,
+            edge_envelope_weight,
+        )
+        denoising = denoising.narrow(1, 1, 3).view(-1, 3)
+        mask = self._dens_noise_mask(data, forces.shape[0], forces.device).view(-1, 1)
+        # On corrupted atoms the "forces" slot carries the predicted noise, in
+        # units of the noise std. The trainer knows which atoms those are and
+        # scores each against the right target.
+        return forces * (~mask) + denoising * mask
 
     def _prepare_inputs(self, data):
         """Add the fairchem-convention fields the backbone expects."""

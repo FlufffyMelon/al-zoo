@@ -1,0 +1,68 @@
+# The parity loss balance plus DeNS, with upstream's MPTrj recipe.
+#
+# Upstream equiformer_v3's direct MPTrj config (the one whose checkpoint scores
+# F1 0.795 / MAE 0.042 eV/atom on Matbench-Discovery) trains with
+#
+#   use_denoising_pos: True
+#   denoising_pos_params: {prob: 0.5, fixed_noise_std: True, std: 0.025,
+#                          corrupt_ratio: 0.5, strict_max_ratio: 0.75}
+#   denoising_pos_coefficient: 10      (force coefficient 20)
+#
+# and all of it carries over. What DeNS does to each loss term:
+#
+#   clean batch       energy x20 + force NLL x6 + stress x5          (unchanged)
+#   corrupted batch   energy x20 + stress x5 on uncorrupted structures
+#                     + upstream's hybrid L2 loss, averaged over all atoms:
+#                         |pred - F|         x force_coefficient on clean atoms
+#                         |pred - noise/std| x coefficient       on corrupted atoms
+#
+# **Why a corrupted batch does not use the NLL.** Its clean atoms keep the clean
+# structure's force labels, but their neighbours have moved, so those labels are
+# off by whatever the movement changed. Upstream's L2 barely notices -- its
+# gradient is unit-size per atom. The NLL divides by a variance that does not
+# expect the mismatch. Measured on MPTrj, warm-started from the epoch-70 stress
+# checkpoint, trunk gradient norms:
+#
+#   clean batch       force NLL x6 / energy x20          = 1.14
+#   corrupted batch   hybrid force x20 / energy x20      = 0.40
+#   corrupted batch   NLL on the same clean atoms x6     = 8.79   (rejected)
+#
+# and it is the moved atoms, not the force encoding (atoms unmoved, encoding on:
+# 1.1x the clean gradient; moved, encoding silenced: 7.3x). Beyond the balance,
+# the NLL would train the variance head to report that label mismatch as
+# uncertainty -- which is what the AL loop acquires on. So the variance head is
+# scored on clean batches only. (scratchpad/check_dens_balance.py)
+#
+# The corrupted step's force pull is 0.36x a clean step's. Upstream's hybrid
+# halves it by construction (the clean atoms are ~half the mean), so ~0.5x would
+# be the exact analogue; the shortfall is because the parity config's clean step
+# is slightly stronger than upstream's l2mae x20 would be. Not tuned away: it is
+# within what a 15-batch estimate at one point in training can resolve.
+#
+# **coefficient 10 is inert at first, and then it is not.** At the warm-start
+# point the DeNS modules are at initialisation and the term's trunk gradient is
+# ~0.1 against energy's ~115, so no gradient measurement can calibrate it -- one
+# would suggest ~2000, which would swamp everything once the head trains. Adam
+# scales each parameter's step by its own gradient history, so the head trains
+# regardless: in two independent 1500-step runs on MPTrj
+# (scratchpad/check_dens_training.py), dens_loss fell from 1.01x the no-skill
+# level to 0.86x and 0.88x, still falling. Watch train/dens_loss against 1.596
+# (predicting zero noise) to see it take off.
+#
+# Not yet measured: whether DeNS improves accuracy here. That smoke run cannot
+# say -- see its docstring -- and the answer needs a full-schedule run compared
+# against the parity config on eval/ metrics (eval never corrupts a batch, so
+# those are comparable across the two; train/energy_loss_MAE is not, since on a
+# corrupted step it scores a moved structure against the clean label).
+
+defaults:
+  - equiformer_v3_mve_stress_parity_trainer
+  - _self_
+
+dens:
+  prob: 0.5
+  std: 0.025
+  corrupt_ratio: 0.5
+  strict_max_ratio: 0.75
+  coefficient: 10.0
+  force_coefficient: 20.0
