@@ -153,6 +153,39 @@ class L1MoleculewiseLoss(BaseLoss):
         return mol_losses
 
 
+class L1PerAtomLoss(BaseLoss):
+    """Absolute error divided by each system's atom count -- upstream's `per_atom_mae`.
+
+    For a system-level extensive quantity, chiefly the energy. An unnormalised
+    loss grades a 100-atom cell on a scale ~100x a 4-atom one, so with MPTrj
+    cell sizes spanning that range most of the gradient comes from the largest
+    cells in the batch. Dividing by the atom count weights every system equally
+    and puts the term in eV/atom, which is also the unit the error is quoted in.
+
+    `batch` is the atom -> system index; without it there is no atom count and
+    the loss degrades to a plain L1 rather than silently normalising by the
+    wrong thing.
+    """
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        batch: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        # Energy arrives as [B] from some heads and [B, 1] from others; left as
+        # is, an [B, 1] against a [B] broadcasts to [B, B] and quietly trains on
+        # every cross pair.
+        pred = pred.reshape(-1)
+        target = target.reshape(-1)
+        diff = (pred - target).abs()
+        if batch is None:
+            return diff
+        natoms = torch.bincount(batch, minlength=diff.shape[0]).to(diff.dtype)
+        return diff / natoms.clamp(min=1)
+
+
 class NLLLossMVE(BaseLoss):
     """
     Computes the negative log likelihood loss per atom, then groups atoms by molecule via scatter,

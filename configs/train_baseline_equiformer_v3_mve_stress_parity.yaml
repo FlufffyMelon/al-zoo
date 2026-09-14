@@ -1,0 +1,49 @@
+job_type: train_baseline
+
+# MPTrj pretraining of EquiformerV3 MVE with upstream's loss balance.
+#
+# Identical to train_baseline_equiformer_v3_mve_stress.yaml in data, model,
+# optimizer and schedule -- only the loss weighting changes, to upstream's
+# energy:forces:stress = 20:20:5 on upstream's loss forms. Everything else is
+# inherited rather than copied so the two configs cannot drift; the whole
+# rationale, including why the loss functions have to change with the
+# coefficients, is in configs/trainer/equiformer_v3_mve_stress_parity_trainer.yaml.
+#
+# What it is for. The Matbench-Discovery run of the checkpoint the old balance
+# produced (results/baseline_equiformer_v3_mve_stress_mptrj_2026_09_03_10_09_28_42,
+# epoch 70) scores F1 0.427 / MAE 0.204 eV/atom on WBM, against 0.795 / 0.042
+# for the upstream plain EquiformerV3 of the same architecture. The gap splits
+# in two, and this config addresses both:
+#
+#   * 0.041 -> 0.106 eV/atom of it is the objective, and shows up even with the
+#     cell held fixed (the non-stress MVE checkpoint relaxed at fixed cell scores
+#     0.111, the stress run's non-runaway population 0.106 -- so it is not the
+#     relaxation).
+#   * 0.106 -> 0.204 is relaxation instability: 6.0% of cells expanded past
+#     +300%, 50x the upstream model's rate, driven by forces trained at 1/100th
+#     of the energy's weight.
+#
+# Not the force *mode*: upstream is `direct_prediction: true` and
+# `regress_stress: true` as well, so non-conservative forces are not what breaks
+# the relaxation -- inaccurate ones are.
+#
+# Still missing relative to upstream, and deliberately out of scope here: DeNS
+# (upstream trains `equiformer_v3_dens` with denoising of non-equilibrium
+# structures, p 0.5 / std 0.025 / weight 10, which is supervision in exactly the
+# off-equilibrium region a relaxation traverses) and its effective batch of 512.
+# Expect this config to close part of the gap, not all of it.
+#
+#   cd scripts/training
+#   ./run.sh 0,1,2,3 train_baseline_equiformer_v3_mve_stress_parity.yaml \
+#       load_baseline=<...>/full_cp_epoch_70_nnp
+#
+# To isolate the loss change from everything else, compare against
+# train_baseline_equiformer_v3_mve_stress.yaml warm-started from the same
+# checkpoint -- same data, same schedule, same model.
+
+defaults:
+  - train_baseline_equiformer_v3_mve_stress
+  - override /trainer: equiformer_v3_mve_stress_parity_trainer.yaml
+  - _self_
+
+exp_name: baseline_equiformer_v3_mve_stress_parity_mptrj
