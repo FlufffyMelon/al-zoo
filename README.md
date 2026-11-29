@@ -1,23 +1,41 @@
-# al-zoo
+# (Journal of Cheminformatics) Active learning does not outperform random sampling for molecular geometry optimization with neural network potentials
+
+<p align="left">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-yellow.svg"></a> <a href="https://github.com/AIRI-Institute/GOLF"><img alt="Built on GOLF" src="https://img.shields.io/badge/built%20on-GOLF-blueviolet"></a>
+</p>
+
+This repository is the official implementation of the paper:
+> Semenchuk, A., Tsypin, A., Khrabrov, K., and Kadurin, A. (2026). <br>
+> **Active learning does not outperform random sampling for molecular geometry optimization with neural network potentials.** <br>
+> *Journal of Cheminformatics*, submitted to the collection "AI and XAI in Drug Discovery" (DOI: `[TODO: paper DOI]`).
+
+**The evaluation results, the selected conformations, the final geometries and the model checkpoints of all runs are archived in the data deposit: `[TODO: Zenodo deposit DOI]`. The repository contains the code, the configuration files of all runs and the scripts that produce the figures and tables of the article. The source LMDB datasets are not part of either; see [Reproducing a paper run](#reproducing-a-paper-run).**
 
 **al-zoo** is a benchmark of active-learning (AL) strategies for molecular
 geometry optimization with neural network potentials (NNPs), built on the
 [GOLF](https://github.com/AIRI-Institute/GOLF) code base. Five AL methods —
 mean-variance estimation (MVE), deep evidential regression, an ensemble of
-prediction heads, last-layer Laplace (LLPR), and the force-field-guided GOLF —
-fine-tune a DimeNet++ model pretrained on the
+prediction heads, last-layer prediction rigidity (LLPR), and the
+force-field-guided GOLF — fine-tune a DimeNet++ model pretrained on the
 [nablaDFT](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01203) dataset by
 querying DFT energies and forces along the model's own optimization
 trajectories; every method is paired with a random-sampling control at the
-same DFT budget. al-zoo is the code behind the paper *"Active learning does
-not outperform random sampling for molecular geometry optimization with neural
-network potentials"* (DOI: `[TODO: paper DOI]`).
+same DFT budget.
 
-**Data.** The run outputs (per-conformation evaluations, uncertainty dumps,
-DFT reference trajectories), the resolved run configurations, and all derived
-data tables are archived in the data deposit: `[TODO: Zenodo deposit DOI]`.
-Heavy artifacts — the LMDB datasets and model checkpoints — are not part of
-this repository; see [Reproducing a paper run](#reproducing-a-paper-run).
+## Results
+
+Success rate $\mathrm{pct}_{\mathrm{success}}$ of the NNP geometry optimization
+of the 1999 test conformations, before ($N = 0$) and after $N = 5000$ DFT
+calculation attempts: the share of optimizations that end within the chemical
+accuracy of 1 kcal/mol of the DFT reference minimum, one-sided. The paper
+reports the full protocol and further metrics.
+
+| Pretrained model | $N = 0$ | Active learning, $N = 5000$ | Random sampling, $N = 5000$ |
+| --- | --- | --- | --- |
+| DimeNet++ | 78.4 | GOLF 82.5 · LLPR 82.6 | 82.5 |
+| MVE | 83.2 | 92.8 | 92.8 |
+| Deep evidential | 18.7 | 90.9 | 90.1 |
+| Ensemble of heads | 86.7 | 93.1 | 92.1 |
 
 ## Installation
 
