@@ -1,0 +1,95 @@
+# Random acquisition, UNIFORM step profile (surrogate_oracle/random_oracle_uniform.yaml), seed 43.
+# Same MVE prod5k recipe and starting checkpoint, but
+# conformations are picked by RandomOracle (target step s ~ (s-1)^-1 on [2, 50],
+# see surrogate_oracle/random_oracle_power.yaml) instead of uncertainty.
+# Calibration is off: there is no uncertainty threshold to calibrate.
+# Diff vs train_GOLF_mve_prod5k.yaml: header, exp_name, redis_host, surrogate_oracle, calibration.
+#
+# Production MVE run: autoresearch-tuned recipe at the base-100k operating point
+# (sim champion exp19), collecting 5k NEW conformations instead of 10k so the run
+# finishes in a reasonable wall-time. Recipe = mve_adaptive PLUS base=100k.
+#
+#   replay_buffer_sample_pct     1.0    (replay-heavy mix, biggest single win)
+#   number_of_base_dataset_samples 100000 (top of the still-climbing quantity axis)
+#   num_epochs_per_update        24
+#   base_lr                      5e-5
+
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 5000 new conformations total, 500 per cycle -> 10 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 240 // 24 = 10
+#   -> 10 cycles * 500 confs/cycle = 5000 = max_total_conformations (buffer full)
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_random_uniform_mve_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on the GPU server) ----------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters: start from the nabla_large MVE baseline (epoch 500).
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-mve/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: mve_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_mve.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve.yaml
+  - surrogate_oracle: random_oracle_uniform.yaml
+  - calibration: none
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+# _self_ is last in `defaults`, so these win over data/ and trainer/ defaults.
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+# 43, not 42: a seed-42 random run would re-draw the molecules the existing
+# random controls already sampled.
+seed: 43

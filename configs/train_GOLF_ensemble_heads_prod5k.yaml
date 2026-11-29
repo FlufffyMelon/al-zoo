@@ -1,0 +1,101 @@
+# Production Ensemble-of-Heads run: same autoresearch-tuned recipe as MVE at
+# the base-100k operating point, collecting 5k new conformations.
+# Recipe = mve_adaptive PLUS base=100k (ensemble-of-heads variant).
+#
+#   replay_buffer_sample_pct     1.0    (replay-heavy mix, biggest single win)
+#   number_of_base_dataset_samples 100000 (top of the still-climbing quantity axis)
+#   num_epochs_per_update        24
+#   base_lr                      5e-5
+#
+# NOTE on baseline checkpoint:
+#   This method trains with a Gaussian-NLL force loss (NLLLossMVE) and N
+#   freshly-initialised readout heads, so it requires a FRESH nabla-large
+#   baseline retrained specifically for ensemble-of-heads.  Do NOT reuse the
+#   plain/MVE baseline directly — the heads are randomly initialised and the
+#   NLL objective differs from plain MSE.
+
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 5000 new conformations total, 500 per cycle -> 10 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 240 // 24 = 10
+#   -> 10 cycles * 500 confs/cycle = 5000 = max_total_conformations (buffer full)
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+# Half the ensemble-of-heads baseline's 32, mirroring how the MVE GOLF run
+# halves its own baseline (64 -> 32): the AL loop carries the env, the oracle
+# and the replay buffer on top of the same training step. The baseline already
+# peaks at ~48 GiB here (6.6 GiB + 13.9 GiB per head at batch 32, three heads),
+# so 32 leaves no room and this model has OOM'd three times before.
+batch_size: 16
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 16
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_ensemble_heads_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on the GPU server) ----------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters: start from the nabla_large ensemble-of-heads baseline.
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-ensemble-of-heads/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  # Not ensemble_heads_trainer: that one carries ReduceLROnPlateau, which the AL
+  # loop cannot reset per cycle. The losses are identical (MSE energy +
+  # NLLLossMVE force, coefs 1.0/0.01) — only the scheduler differs.
+  - trainer: mve_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_ensemble_heads.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_ensemble_heads.yaml
+  - surrogate_oracle: ensemble_heads_oracle.yaml
+  - calibration: adaptive
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+# _self_ is last in `defaults`, so these win over data/ and trainer/ defaults.
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

@@ -1,0 +1,63 @@
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 1000 new conformations total, 500 per cycle -> exactly 2 collect+finetune cycles.
+#   num_training_episodes_per_update -> DFT queue size -> new conformations / cycle
+#   max_total_conformations          -> replay-buffer capacity; training stops when full
+#   num_iterations = max_epochs_num // num_epochs_per_update = 2
+num_training_episodes_per_update: 500
+max_total_conformations: 10000
+num_epochs_per_update: 5
+max_epochs_num: 100
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_mve_nabla_large
+
+# --- Dataloader paths (nabla_large on the GPU server) ----------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters: start from the nabla_large MVE baseline (epoch 500).
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-mve/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+# Redis that the DFT workers are attached to. Set to wherever the trainer can
+# reach the reaper/redis head (redis-server runs redis on 6380 in the current setup).
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: mve_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_mve.yaml
+  - logger: clearml_logger.yaml
+  - actor: actor_mve.yaml
+  - surrogate_oracle: mve_oracle.yaml
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

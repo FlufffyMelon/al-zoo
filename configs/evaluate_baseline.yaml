@@ -26,7 +26,7 @@ evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
 results_db_path: ${checkpoint_path}/results.lmdb
 
 # Server parameters
-redis_host: 10.233.30.252
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6380
 
 defaults:

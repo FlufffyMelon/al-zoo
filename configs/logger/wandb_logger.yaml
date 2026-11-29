@@ -2,3 +2,7 @@ _target_: GOLF.logger.Logger
 
 keep_n_episodes: 100
 project_name: ${project_name}
+exp_name: ${exp_name}
+watch_model: false
+backend:
+  _target_: GOLF.logger.WandbBackend

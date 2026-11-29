@@ -5,5 +5,5 @@ _target_: GOLF.uncertainty.surrogate_oracles.MVEOracle
 #   threshold: 0.000368
 force_threshold_strategy:
   _target_: GOLF.uncertainty.thresholding.FixedThreshold
-  threshold: 0.00001
+  threshold: 1e-4
 verbose: false

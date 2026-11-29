@@ -7,15 +7,15 @@ feature_name: force_mag_diff
 aggregation: mean
 
 threshold_strategy:
-  _target_: GOLF.uncertainty.thresholding.TrajectoryMaxQuantileThreshold
-  quantile: 0.8
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 0.5
 
 # Optional gating criteria
 mean_force_cos_thresh: 0.9
 # delta_energy_thresh: 1.0e-4
 
 checkpoint:
-  - /home/jovyan/semenchuk/GOLF-pyg/checkpoints/dimenet-baseline-criteria/neural_oracle_ema.pt
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-criteria/neural_oracle_ema.pt
 remap: False
 
 verbose: False

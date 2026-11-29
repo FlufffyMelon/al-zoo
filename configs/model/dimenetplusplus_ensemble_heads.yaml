@@ -1,0 +1,23 @@
+_target_: GOLF.models.DimeNetPlusPlusEnsembleHeads
+
+node_latent_dim: 50
+hidden_channels: 256
+num_blocks: 6
+int_emb_size: 64
+basis_emb_size: 8
+out_emb_channels: 256
+num_spherical: 7
+num_radial: 6
+envelope_exponent: 5
+num_before_skip: 1
+num_after_skip: 2
+num_output_layers: 3
+cutoff: 5.0
+regress_forces: True
+use_pbc: False
+otf_graph: True
+
+# Peak memory at batch_size 32 is 6.6 GiB + 13.9 GiB per head (measured by
+# scripts/utils/probe_ensemble_memory.py): 5 heads needs 76 GiB and does not fit
+# an 80 GiB A100 once NCCL and the DDP buckets are added, 3 heads needs 48 GiB.
+num_heads: 3

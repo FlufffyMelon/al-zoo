@@ -1,0 +1,45 @@
+# LLPR trainer: LLPR is a POST-HOC uncertainty method, so the network trains as
+# a plain DimeNet++ with ordinary energy+force regression (force-dominant) —
+# NO likelihood/NLL terms. The LLPR covariance + Cholesky + alpha are recomputed
+# after each AL cycle by _llpr_recompute in pipelines.py, independent of this
+# trainer. This config mirrors the plain openff regression recipe but is kept
+# separate so LLPR-specific training knobs can diverge without touching the
+# shared openff trainer.
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+# Per-step warmup -> cosine decay, reset at the start of every collection cycle.
+# steps_per_cycle is supplied by the trainer.
+lr_scheduler:
+  _target_: GOLF.utils.schedulers.WarmupCosineSchedulerWithRestart
+  _partial_: true
+  base_lr: 1e-5
+  min_lr: 1.0e-7
+  warmup_lr: 1.0e-8
+  warmup_fraction: 0.1
+
+# Plain DimeNet++ head (no MVE/DE uncertainty output): standard GOLF energy+force
+# regression losses (force-dominant), NOT the MVE/DE likelihood losses.
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.MSELoss
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.L2MoleculewiseLoss
+  reduction: "mean"
+
+energy_loss_coef: 0.01
+force_loss_coef: 1.0
+batch_size: ${batch_size}
+clip_value: 1.0

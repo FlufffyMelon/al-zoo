@@ -2,8 +2,10 @@ import argparse
 import os
 import logging
 import tempfile
+import threading
 import time
 import pickle
+import shutil
 import subprocess
 import traceback
 import uuid
@@ -16,6 +18,16 @@ from distributed_dft.utils import setup_logging, str_to_bool
 
 # Create a logger for this module
 logger = logging.getLogger("dft_client")
+
+# Heartbeat: a worker refreshes worker:hb:<id> every HEARTBEAT_INTERVAL seconds
+# with a TTL of HEARTBEAT_TTL. If the process dies, the key expires and the
+# reaper requeues whatever task the worker was holding. TTL must comfortably
+# exceed the interval so a busy-but-alive worker is never considered dead.
+HEARTBEAT_INTERVAL = 30
+HEARTBEAT_TTL = 90
+
+# How long brpoplpush blocks waiting for a task before looping (seconds).
+CLAIM_TIMEOUT = 10
 
 
 def run_dft_worker(
@@ -59,6 +71,14 @@ def run_dft_worker(
     task_path = os.path.join(temp_dir, f"dft_task_{client_id}_{unique_id}.pkl")
     result_path = os.path.join(temp_dir, f"dft_result_{client_id}_{unique_id}.pkl")
 
+    # Per-call psi4 scratch subdir, cleaned up by the parent after the subprocess
+    # returns so leftover scratch never accumulates even if the child crashes.
+    base_scratch = os.environ.get("PSI4_SCRATCH_DIR")
+    call_scratch = None
+    if base_scratch:
+        call_scratch = os.path.join(base_scratch, f"{client_id}_{unique_id}")
+        os.makedirs(call_scratch, exist_ok=True)
+
     # Write task data
     with open(task_path, "wb") as f:
         pickle.dump(task, f)
@@ -82,10 +102,9 @@ def run_dft_worker(
         env["MKL_NUM_THREADS"] = str(num_threads)
         env["OPENBLAS_NUM_THREADS"] = str(num_threads)
 
-        # Propagate per-instance Psi4 scratch directory if set
-        scratch_dir = os.environ.get("PSI4_SCRATCH_DIR")
-        if scratch_dir:
-            env["PSI4_SCRATCH_DIR"] = scratch_dir
+        # Point the child at its dedicated per-call scratch subdir
+        if call_scratch:
+            env["PSI4_SCRATCH_DIR"] = call_scratch
 
         # Run the DFT worker as a subprocess
         completed_process = subprocess.run(
@@ -129,13 +148,19 @@ def run_dft_worker(
                 )
             else:
                 logger.warning(
-                    f"Client {client_id}: Task {conf_id} (step={stp}) did not converge"
+                    f"FAIL_SCF Client {client_id}: Task {conf_id} (step={stp}) did not converge (returncode 0, energy None)"
                 )
+        else:
+            elapsed_time = time.time() - start_time
+            logger.error(
+                f"FAIL_CRASH Client {client_id}: Task {conformation_id} (step={step}) subprocess exited with returncode {completed_process.returncode} after {elapsed_time:.2f} seconds"
+            )
+            logger.debug(f"Worker stdout tail:\n{completed_process.stdout[-2000:]}")
     except subprocess.TimeoutExpired as e:
         # Handle calculation timeout
         elapsed_time = time.time() - start_time
         logger.error(
-            f"Client {client_id}: DFT calculation timed out for task {conformation_id} (step={step}) after {elapsed_time:.2f} seconds: {e}"
+            f"FAIL_TIMEOUT Client {client_id}: DFT calculation timed out for task {conformation_id} (step={step}) after {elapsed_time:.2f} seconds: {e}"
         )
         if e.stdout is not None:
             logger.debug(f"Worker stdout:\n{e.stdout.decode('utf-8')}")
@@ -149,10 +174,12 @@ def run_dft_worker(
         )
         logger.debug(traceback.format_exc())
 
-    # Clean up temporary files
+    # Clean up temporary files and this call's scratch directory
     try:
         os.remove(task_path)
         os.remove(result_path)
+        if call_scratch is not None:
+            shutil.rmtree(call_scratch, ignore_errors=True)
     except Exception as e:
         logger.error(f"Client {client_id}: Error cleaning up temporary files: {e}")
         pass
@@ -160,31 +187,50 @@ def run_dft_worker(
     return result
 
 
-def get_next_task(redis_conn) -> Tuple[Optional[str], Optional[Tuple]]:
-    """Get the next task from the global queue
+def claim_task(
+    redis_conn, processing_key: str, timeout: int
+) -> Tuple[Optional[str], Optional[Tuple]]:
+    """Atomically claim the next task from the global queue.
+
+    Uses ``BRPOPLPUSH`` to move a task id from ``global_queue`` into the worker's
+    own ``processing_key`` list in a single atomic step. The id stays in that
+    list until the worker acks it (see ``ack_task``); if the worker dies first,
+    the reaper finds the id there and puts it back on the global queue, so no
+    task is silently lost.
 
     Returns:
-        (task_id, task_data) tuple or (None, None) if no tasks
+        (task_id, task_data) or (None, None) if no task arrived within ``timeout``.
     """
-    task_id = redis_conn.rpop("global_queue")
+    raw_id = redis_conn.brpoplpush("global_queue", processing_key, timeout=timeout)
+    if raw_id is None:
+        return None, None
 
-    if task_id:
-        logger.info(f"Found task: {task_id.decode()}")
-        # Get the task data
-        task_data = redis_conn.get(f"taskdata:{task_id.decode()}")
-        if task_data:
-            return task_id.decode(), pickle.loads(task_data)
+    task_id = raw_id.decode()
+    task_data = redis_conn.get(f"taskdata:{task_id}")
+    if task_data is None:
+        # Task payload expired or was removed: drop the dangling id and skip.
+        logger.warning(f"No taskdata for {task_id}; dropping from {processing_key}")
+        redis_conn.lrem(processing_key, 1, task_id)
+        return None, None
 
-    # No tasks found in global queue
-    return None, None
+    logger.info(f"Claimed task: {task_id}")
+    return task_id, pickle.loads(task_data)
 
 
-def store_result(redis_conn, task_id: str, result: Tuple) -> None:
+def ack_task(redis_conn, processing_key: str, task_id: str) -> None:
+    """Remove a finished task id from the worker's processing list."""
+    redis_conn.lrem(processing_key, 1, task_id)
+
+
+def store_result(
+    redis_conn, task_id: str, result: Tuple, worker_id: Optional[str] = None
+) -> None:
     """Store the result of a completed task with status tracking
 
     Args:
         task_id: The task identifier
         result: The calculation result
+        worker_id: Worker that computed the result (stored for provenance)
     """
     result_key = f"result:{task_id}"
 
@@ -196,6 +242,8 @@ def store_result(redis_conn, task_id: str, result: Tuple) -> None:
         "status": status,
         "timestamp": str(time.time()),
     }
+    if worker_id is not None:
+        mapping["worker"] = worker_id
 
     logger.info(f"Storing result for task {task_id}")
     redis_conn.hset(result_key, mapping=mapping)
@@ -212,6 +260,33 @@ def store_result(redis_conn, task_id: str, result: Tuple) -> None:
     # Set expiration on task data instead of deleting it immediately
     # This ensures the data remains available for some time if needed
     redis_conn.expire(f"taskdata:{task_id}", 3600)  # 1 hour TTL
+
+
+def _heartbeat_loop(redis_conn, hb_key: str, stop_event: threading.Event) -> None:
+    """Refresh the worker's heartbeat key until ``stop_event`` is set."""
+    while not stop_event.is_set():
+        try:
+            redis_conn.set(hb_key, time.time(), ex=HEARTBEAT_TTL)
+        except redis.exceptions.RedisError as e:
+            logger.warning(f"Heartbeat update failed: {e}")
+        stop_event.wait(HEARTBEAT_INTERVAL)
+
+
+def _wait_for_redis(redis_conn, redis_host: str, redis_port: int) -> None:
+    """Block until Redis answers a ping.
+
+    Workers are started by supervisord alongside the SSH tunnel, so Redis may
+    be momentarily unreachable at boot. Rather than crash-loop, wait for it.
+    """
+    while True:
+        try:
+            redis_conn.ping()
+            return
+        except redis.exceptions.RedisError as e:
+            logger.warning(
+                f"Redis at {redis_host}:{redis_port} not reachable yet ({e}); retrying in 5s"
+            )
+            time.sleep(5)
 
 
 def start_client(
@@ -264,30 +339,45 @@ def start_client(
         f"Created temporary directory for client {client_id}: {client_temp_dir}"
     )
 
-    # Set up Redis and task manager
-    redis_conn = redis.Redis(host=redis_host, port=redis_port)
+    # Set up Redis and wait until it is reachable (tunnel may still be coming up)
+    redis_conn = redis.Redis(host=redis_host, port=redis_port, protocol=2)
+    _wait_for_redis(redis_conn, redis_host, redis_port)
 
-    # Verify Redis availability
-    try:
-        redis_conn.ping()
-    except redis.exceptions.RedisError as e:
-        logger.error(f"Failed to reach Redis at {redis_host}:{redis_port}: {e}")
-        raise RuntimeError(f"Redis is unavailable at {redis_host}:{redis_port}") from e
+    # A unique id per *process incarnation* (not just per slot): if supervisord
+    # restarts this worker, the new run gets a fresh processing list, and the
+    # reaper cleans up the dead incarnation's list independently.
+    worker_id = f"{client_id}-{uuid.uuid4().hex[:6]}"
+    processing_key = f"processing:{worker_id}"
+    hb_key = f"worker:hb:{worker_id}"
+    logger.info(f"Worker {worker_id} ready with {num_threads} threads")
 
-    worker_id = f"{os.uname().nodename}_{os.getpid()}"
-    logger.info(f"Starting worker {worker_id} with {num_threads} threads")
+    # Set the first heartbeat synchronously *before* claiming anything, so the
+    # reaper never sees a processing entry without a matching heartbeat.
+    redis_conn.set(hb_key, time.time(), ex=HEARTBEAT_TTL)
+    stop_event = threading.Event()
+    hb_thread = threading.Thread(
+        target=_heartbeat_loop,
+        args=(redis_conn, hb_key, stop_event),
+        daemon=True,
+    )
+    hb_thread.start()
 
     # Set environment variables for DFT calculations
     os.environ["OMP_NUM_THREADS"] = str(num_threads)
     os.environ["MKL_NUM_THREADS"] = str(num_threads)
     os.environ["OPENBLAS_NUM_THREADS"] = str(num_threads)
 
-    # Main processing loop
-    while True:
-        # Get a task using round-robin
-        task_id, task_data = get_next_task(redis_conn)
+    try:
+        # Main processing loop
+        while True:
+            task_id, task_data = claim_task(
+                redis_conn, processing_key, CLAIM_TIMEOUT
+            )
 
-        if task_id:
+            if task_id is None:
+                # No task arrived within CLAIM_TIMEOUT; loop and wait again.
+                continue
+
             logger.info(f"Worker {worker_id} processing task {task_id}")
 
             # Process the task
@@ -300,13 +390,16 @@ def start_client(
                 client_id=client_id,
             )
 
-            # Store the result
-            store_result(redis_conn, task_id, result)
+            # Store the result, then ack so the reaper won't requeue it
+            store_result(redis_conn, task_id, result, worker_id)
+            ack_task(redis_conn, processing_key, task_id)
             logger.info(f"Task {task_id} completed and result stored")
-        else:
-            logger.debug("No tasks available, sleeping for 60 seconds")
-            # No tasks available, sleep for a bit
-            time.sleep(60)
+    finally:
+        stop_event.set()
+        try:
+            redis_conn.delete(hb_key)
+        except redis.exceptions.RedisError:
+            pass
 
 
 if __name__ == "__main__":

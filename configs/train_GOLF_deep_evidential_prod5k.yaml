@@ -1,0 +1,90 @@
+# Production Deep-Evidential run: the autoresearch-tuned recipe at the base-100k
+# operating point (sim champion exp19), collecting 5k NEW conformations instead
+# of 10k so the run finishes in a reasonable wall-time. Mirror of the MVE prod
+# config (train_GOLF_mve_prod5k) so the two runs differ only in the uncertainty
+# head + its oracle/calibration signal, not the data recipe or LR schedule.
+#
+#   replay_buffer_sample_pct       1.0    (replay-heavy mix)
+#   number_of_base_dataset_samples 100000 (top of the quantity axis)
+#   num_epochs_per_update          24
+#   base_lr                        5e-5   (WarmupCosineSchedulerWithRestart)
+
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 5000 new conformations total, 500 per cycle -> 10 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 240 // 24 = 10
+#   -> 10 cycles * 500 confs/cycle = 5000 = max_total_conformations (buffer full)
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_de_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on the GPU server) ----------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters: start from the nabla_large deep-evidential baseline
+# (epoch 250). remap_baseline strips the checkpoint's `nnp.` prefix to match the
+# model state_dict (the checkpoint already carries the nu/alpha/beta heads).
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-deep-evidential/full_cp_epoch_250_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: deep_evidential_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_deep_evidential.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_deep_evidential.yaml
+  - surrogate_oracle: deep_evidential_oracle.yaml
+  - calibration: adaptive_epistemic
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+# _self_ is last in `defaults`, so these win over data/ and trainer/ defaults.
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

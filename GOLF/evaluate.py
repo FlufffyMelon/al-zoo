@@ -155,8 +155,14 @@ def evaluate_during_training(
                 eval=True
             )
             for i, conformation_id in enumerate(conformation_ids):
-                # Handle unsuccessful optimizations
-                if energies[i] is None or energies[i] > initial_energies[i]:
+                # Drop conformations whose DFT calculation failed (did not converge or
+                # timed out): discard them entirely rather than counting them as diverged,
+                # so a few failed calculations don't zero-out the metrics or waste the
+                # conformations that did converge.
+                if energies[i] is None:
+                    continue
+                # Handle unsuccessful optimizations (energy increased instead of decreased)
+                if energies[i] > initial_energies[i]:
                     result[conformation_id]["optimization_diverged"] = True
                     result[conformation_id]["delta_initial_final_dft_energy"] = 0.0
                     result[conformation_id]["dft_pct_of_minimized_energy"] = 0.0
@@ -198,11 +204,16 @@ def evaluate_during_training(
     final_results = {}
     result = {k: v for k, v in result.items() if "optimization_diverged" in v}
 
-    # Handle unsuccessful optimizations (where dft did not
-    # converge or energy increased instead of decreased)
+    # Percentages are taken over the conformations that produced a valid DFT result,
+    # not the full eval_episodes count, since failed/timed-out conformations were
+    # dropped above. Expose how many were actually evaluated so the drop is visible.
+    n_evaluated = len(result)
+    final_results["eval/n_evaluated"] = n_evaluated
+
+    # Handle unsuccessful optimizations (energy increased instead of decreased)
     unsuccessful_ids = [k for k, v in result.items() if v["optimization_diverged"]]
     final_results["eval/pct_diverged"] = (
-        float(len(unsuccessful_ids)) / eval_episodes * 100
+        float(len(unsuccessful_ids)) / n_evaluated * 100 if n_evaluated else 0.0
     )
 
     # Count successful optimizations (where final
@@ -216,23 +227,28 @@ def evaluate_during_training(
                 ]
             )
         )
-        / eval_episodes
+        / n_evaluated
         * 100
+        if n_evaluated
+        else 0.0
     )
 
-    # Get all metric keys from the first item (all results should have the same keys)
-    metric_keys = next(iter(result.values())).keys()
-    for metric in metric_keys:
-        if metric in ["optimization_diverged", "delta_initial_optimal_dft_energy"]:
-            continue
-        values = [
-            result_dict[metric]
-            for result_dict in result.values()
-            if metric in result_dict
-        ]
-        if values:
-            final_results["eval/" + metric + "(mean)"] = np.mean(values).item()
-            final_results["eval/" + metric + "(std)"] = np.std(values).item()
+    # Get all metric keys from the first item (all results should have the same keys).
+    # Skip aggregation entirely when no conformation produced a valid DFT result
+    # (e.g. every eval calculation timed out) so we don't crash on an empty result set.
+    if result:
+        metric_keys = next(iter(result.values())).keys()
+        for metric in metric_keys:
+            if metric in ["optimization_diverged", "delta_initial_optimal_dft_energy"]:
+                continue
+            values = [
+                result_dict[metric]
+                for result_dict in result.values()
+                if metric in result_dict
+            ]
+            if values:
+                final_results["eval/" + metric + "(mean)"] = np.mean(values).item()
+                final_results["eval/" + metric + "(std)"] = np.std(values).item()
     evaluation_time = time.perf_counter() - evaluation_start
     final_results["eval/time"] = evaluation_time
     actor.train()

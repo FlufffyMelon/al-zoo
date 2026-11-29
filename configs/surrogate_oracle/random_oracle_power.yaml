@@ -1,0 +1,13 @@
+# Random-acquisition control for the prod5k runs. Every trajectory gets a target
+# step s ~ P(s) ∝ (s-1)^-alpha on [min_step, max_step]; the conformation is sent
+# to DFT if the optimization reaches s. alpha=1 matches the pooled selection-step
+# histogram of the 7 uncertainty-driven prod5k runs (quantiles 3/7/18/33 vs real
+# 2/7/20/35, mean 12.3 vs 13). max_step = train TL (wrapper/optimization.yaml).
+_target_: GOLF.uncertainty.surrogate_oracles.RandomOracle
+
+step_dist: power
+alpha: 1.0
+min_step: 2
+max_step: 50
+seed: ${seed}
+verbose: false

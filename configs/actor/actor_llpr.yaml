@@ -1,0 +1,4 @@
+_target_: GOLF.GOLF_actor.ActorLLPR
+
+nnp: ${model}
+forces_norm_limit: ${forces_norm_limit}

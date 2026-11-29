@@ -5,16 +5,41 @@ import sys
 
 # Add the parent directory to the Python path if the script is run directly
 if __name__ == "__main__":
-    # Get the directory of this script
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    # Get the parent directory (GOLF)
-    parent_dir = os.path.dirname(script_dir)
-    # Get the root directory (parent of GOLF)
-    root_dir = os.path.dirname(parent_dir)
+    pkg_parent = os.path.dirname(script_dir)
+    if pkg_parent not in sys.path:
+        sys.path.insert(0, pkg_parent)
 
-    # Add the root directory to the Python path
-    if root_dir not in sys.path:
-        sys.path.insert(0, root_dir)
+
+def _early_thread_cap():
+    """Cap BLAS/OpenMP thread pools BEFORE importing numpy/psi4.
+
+    These libraries read OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS at
+    import time and size their thread pools then. Setting them later (as main()
+    did) is too late — the pools already spun up ~15 threads and oversubscribed
+    the CPU, causing 600s DFT timeouts. Parse --num_threads manually here since
+    argparse has not run yet at module load.
+    """
+    n = "8"
+    argv = sys.argv[1:]
+    for i, tok in enumerate(argv):
+        if tok == "--num_threads" and i + 1 < len(argv):
+            n = argv[i + 1]
+            break
+        if tok.startswith("--num_threads="):
+            n = tok.split("=", 1)[1]
+            break
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = n
+
+
+_early_thread_cap()
 
 import numpy as np
 import psi4
@@ -65,7 +90,6 @@ def get_dft_forces_energy(mol):
         forces = -np.array(gradient) / PSI4_BOHR2ANGSTROM
         return energy, forces
     except SCFConvergenceError:
-        # Set energy to some threshold if SOSCF does not converge
         return None, None
     finally:
         psi4.core.clean()

@@ -19,7 +19,6 @@ logging_tcp_client: false
 
 # Paths
 db_path: ${hydra:runtime.cwd}/../../data/artem_lmdb/test_trajectories_initial.lmdb
-# checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/dimenet-GOLF-catboost-new-diversity
 checkpoint_path: ${hydra:runtime.cwd}/../../checkpoints/nabla_large_checkpoints/dimenet-baseline-deep-evidential/
 agent_path:
   - ${checkpoint_path}/full_cp_epoch_250_nnp
@@ -29,16 +28,15 @@ evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
 results_db_path: ${checkpoint_path}/results.lmdb
 
 # Server parameters
-# redis_host: 10.233.30.252
+# redis_host: <internal-ip>
 # redis_port: 6380
-redis_host: 10.232.168.199
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6381
 
 defaults:
   - _self_
   - env: optimization_env.yaml
   - policy: lbfgs_evaluate.yaml
-  # - policy: geometric_tric_evaluate.yaml
   - model: dimenetplusplus_deep_evidential.yaml
   - actor: actor_deep_evidential.yaml
 

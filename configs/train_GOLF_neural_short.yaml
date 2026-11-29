@@ -30,7 +30,7 @@ full_checkpoint_freq: 1
 light_checkpoint_freq: 1
 
 # Server parameters
-redis_host: 10.233.30.252
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6380
 
 defaults:
@@ -44,7 +44,6 @@ defaults:
   - actor: single_actor.yaml
   - surrogate_oracle: neural_oracle.yaml
   - genuine_oracle: dft_oracle.yaml
-  - calibration: neural_oracle_calibration.yaml
 
 # need this to set working dir as current dir
 hydra:

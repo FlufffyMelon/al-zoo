@@ -1,0 +1,54 @@
+# Baseline trainer for the energy-evidential DE model.
+#
+# Same coefficient logic as mve_energy_trainer.yaml: the 0.01 follows the NLL,
+# so with the NIG likelihood on the energy branch the weights are
+# default_trainer.yaml's (energy 0.01, force 1.0). See that config for the run
+# that established this — at force_loss_coef 0.01 the plain L2 force branch
+# contributed nothing to the total loss and force_mae came out ~35x worse.
+# lr follows default_trainer.yaml too (5e-4, not deep_evidential_trainer.yaml's
+# 0.5e-4): the force branch is now the plain-L2-at-1.0 regime 5e-4 was tuned for.
+#
+# Note this drops the L1AtomwiseLoss deep_evidential_trainer.yaml puts on the
+# energy: the energy branch now carries the NIG likelihood, whose lambda_reg
+# term is itself an L1 penalty on the energy residual, so the energy is still
+# fitted -- just through the evidential loss rather than alongside it.
+
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  factor: 0.8
+  patience: 10
+  min_lr: 1.0e-7
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossDeepEvidential
+    lambda_reg: 0.2
+    target: energy
+    # 0.5 carried over from the MVE-energy sweep, which is where it was measured
+    # — the NIG likelihood has the same 1/variance gradient scaling, but this
+    # value has NOT been swept against the DE loss itself.
+    beta_nll: 0.5
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.L2MoleculewiseLoss
+  reduction: "mean"
+
+energy_loss_coef: 0.01
+force_loss_coef: 1.0
+batch_size: ${batch_size}
+clip_value: 1.0

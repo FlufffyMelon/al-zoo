@@ -6,11 +6,12 @@
 set -e  # Exit immediately if any command fails
 
 # 1) Activate conda environment
-source /home/user/miniconda3/bin/activate golf_env
-
+# Activate the conda environment (assumes conda is on PATH).
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate golf_env
 # 2) Log into Weights & Biases
 echo "Logging into W&B..."
-wandb login 14cf2f9f0509145e11304c3935b5427d894b12f3
+wandb login "${WANDB_API_KEY:?set WANDB_API_KEY; API keys are not committed}"
 
 # 3) Resolve script directory
 SCRIPT_DIR=$(dirname "$(realpath "$0")")

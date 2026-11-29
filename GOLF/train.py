@@ -144,7 +144,9 @@ class GOLFTrainer:
 
         # Create additional_outputs dict to the loss functions
         additional_energy_outputs = {
-            k: v for k, v in output.items() if k in ["energy_variance"]
+            k: v
+            for k, v in output.items()
+            if k in ["energy_variance", "nu", "alpha", "beta"]
         }
         # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
         additional_force_outputs = {
@@ -269,6 +271,7 @@ class GOLFTrainer:
         alpha_sum = torch.zeros(1, device=self.local_rank)
         beta_sum = torch.zeros(1, device=self.local_rank)
         has_evidential = False
+        has_force_variance = False
 
         # RLL accumulators (force calibration). See GOLF/train.py docstring in
         # the RLL block below for the derivation. Only populated when the model
@@ -296,7 +299,9 @@ class GOLFTrainer:
 
             # Create additional_outputs dict to the loss functions
             additional_energy_outputs = {
-                k: v for k, v in output.items() if k in ["energy_variance"]
+                k: v
+                for k, v in output.items()
+                if k in ["energy_variance", "nu", "alpha", "beta"]
             }
             # Include MVE variance and Deep Evidential parameters (nu, alpha, beta)
             additional_force_outputs = {
@@ -345,9 +350,13 @@ class GOLFTrainer:
                     # energy_variance = output["energy_variance"].to(self.local_rank)
                     energy_variance = output["energy_variance"].mean()
                     energy_variance_sum += energy_variance
-                if "forces_variance" in output.keys():
-                    # Ensure forces_variance is on the correct device
-                    # forces_variance = output["forces_variance"].to(self.local_rank)
+                # A model built with return_force_variance=False still emits the
+                # key, filled with zeros, which would turn RLL into a
+                # meaningless finite number rather than an obvious no-op.
+                if output.get("forces_variance") is not None and bool(
+                    output["forces_variance"].any()
+                ):
+                    has_force_variance = True
                     forces_variance = output["forces_variance"].mean()
                     forces_variance_sum += forces_variance
 
@@ -396,7 +405,7 @@ class GOLFTrainer:
             # Average MAEs
             avg_energy_variance = energy_variance_sum.item() / total_molecule_count
             metrics.update({"eval/energy_variance": avg_energy_variance.item()})
-        if "forces_variance" in output.keys():
+        if has_force_variance:
             dist.all_reduce(forces_variance_sum, op=dist.ReduceOp.SUM)
             avg_force_variance = forces_variance_sum.item() / total_atom_count
             metrics.update({"eval/force_variance": avg_force_variance.item()})

@@ -26,16 +26,16 @@ log_dir: ${hydra:runtime.cwd}/../../results
 # Checkpoint parameters
 load_baseline:
   # - ${hydra:runtime.cwd}/../../checkpoints/dimenet-baseline-train-medium/dimenet_baseline_train_medium_neural
-  - /home/jovyan/semenchuk/GOLF-pyg/checkpoints/dimenet-baseline-criteria/light_cp_iter_500_nnp
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-criteria/light_cp_iter_500_nnp
 load_trainer: null
 remap: True
 full_checkpoint_freq: 5
 light_checkpoint_freq: 1
 
 # Server parameters
-# redis_host: 10.233.30.252
+# redis_host: <internal-ip>
 # redis_port: 6380
-redis_host: 10.232.120.89
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6381
 
 defaults:
@@ -49,7 +49,6 @@ defaults:
   - actor: single_actor.yaml
   - surrogate_oracle: openff_oracle.yaml
   - genuine_oracle: dft_oracle.yaml
-  - calibration: disabled.yaml
 
 # need this to set working dir as current dir
 hydra:

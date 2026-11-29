@@ -1,0 +1,72 @@
+# Conda environment for al-zoo: the exact dependency set of the paper's
+# training / evaluation runs.
+#
+# Recovered from the wandb offline-run snapshot of the production runs
+# (conda env `golf_env`, python 3.11.14, torch 2.2.0 + cu121) and trimmed to
+# the importable dependency set of the GOLF package and its scripts.
+#
+#   conda env create -f environment.yml
+#   conda activate al_zoo
+#
+# The DFT workers run psi4 and live in a SEPARATE, much lighter environment:
+#   conda env create -f deploy/worker_env.yml      (see also scripts/install_env.sh)
+#
+# CPU-only machines: replace the cu121 wheel indexes with
+#   --extra-index-url https://download.pytorch.org/whl/cpu
+#   --find-links https://data.pyg.org/whl/torch-2.2.0+cpu.html
+# and the +pt22cu121 wheel suffixes with +pt22cpu.
+name: al_zoo
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - numpy=1.26.4
+  - scipy=1.16.3
+  - openmm=8.4.0
+  # wandb 0.16.3 imports pkg_resources at import time; setuptools >= 81
+  # removed it (the paper runs used conda setuptools 80.9.0).
+  - setuptools<81
+  # OpenFF surrogate-oracle stack. The OpenFF project distributes via
+  # conda-forge; the paper runs used git-snapshot builds of the same packages
+  # (openff-toolkit 0.18.0.post10+g8f25ca2f, openff-units 0.3.2.dev22,
+  # openforcefields 2025.10.1). PyPI is currently not a reliable source for
+  # these (yanked/incomplete metadata) - keep them on conda.
+  - openff-toolkit
+  - openff-units
+  - openforcefields
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu121
+      - --find-links https://data.pyg.org/whl/torch-2.2.0+cu121.html
+      - torch==2.2.0
+      - torch-geometric==2.4.0
+      - torch-scatter==2.1.2+pt22cu121
+      - torch-sparse==0.6.18+pt22cu121
+      - torch-cluster==1.6.3+pt22cu121
+      - rdkit==2025.9.3
+      - lmdb==1.6.2
+      - gymnasium==1.0.0
+      - orjson==3.10.15
+      - tabulate==0.9.0
+      - ase==3.22.1
+      - networkx==3.6.1
+      - sympy==1.12
+      - tqdm==4.67.1
+      - pyyaml==6.0.3
+      - hydra-core==1.3.2
+      - hydra-colorlog==1.2.0
+      - omegaconf==2.3.0
+      - wandb==0.16.3
+      - redis==7.0.1
+      - nabladft==2.0.0a0
+      # paper table / figure scripts (paper/): any modern versions work; the
+      # manuscript itself was produced in a separate venv (pandas 3.1.1,
+      # matplotlib 3.11.2, pyarrow 26, numpy 2.5) that is independent of the
+      # training environment above.
+      - pandas
+      - matplotlib
+      - pyarrow
+      # NOTE: openff-interchange is NOT required - the OpenFF oracle builds
+      # OpenMM systems via the pre-interchange ForceField.create_openmm_system
+      # API (GOLF/utils/openff_utils.py). Install it only if you need it for
+      # something else (conda-forge, or PyPI on python >= 3.12).

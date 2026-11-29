@@ -1,0 +1,8 @@
+# Like adaptive_llpr.yaml but for the force-uncertainty branch.
+# LLPRForceOracle writes info["force_magnitude_dispersion"]; signal: force
+# maps to that key in _SIGNAL_TO_INFO_KEY (calibration.py).
+enabled: true
+num_episodes: 256
+target_quantile: 0.95
+signal: force          # LLPRForceOracle writes info["force_magnitude_dispersion"]
+cos_threshold: null    # cosine-sim gate; null = disabled

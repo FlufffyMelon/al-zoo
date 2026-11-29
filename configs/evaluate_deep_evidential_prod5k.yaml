@@ -1,0 +1,65 @@
+# Standalone DFT eval for the DE (deep_evidential) prod5k run.
+#
+# job_type: evaluate runs SINGLE-process (no DDP): it loads ONE checkpoint into
+# the actor, optimizes every conformation in the test set, and submits the final
+# geometry of each to the DFT worker pool (redis) for a ground-truth energy. The
+# uncertainty head is NOT used at eval time -- there is no surrogate_oracle or
+# calibration here, only the plain optimize+DFT loop.
+#
+# All artifacts derive from ${checkpoint_path}, so pointing checkpoint_path at a
+# per-checkpoint results subfolder isolates every eval's metrics/results.lmdb.
+# The launcher (run_MLSpace_golf_de_eval5k.sh) overrides checkpoint_path and
+# agent_path once per checkpoint (0/1000/2000/3000/4000/5000 confs).
+
+job_type: evaluate
+
+# Global parameters
+batch_size: 64 # conformations optimized in parallel (matches autoresearch evals)
+evaluate_initial_conformations: false
+conf_number: -1 # -1 = full test set (2000 confs, same as the exp01-exp10 evals)
+forces_norm_limit: 10.0
+resume: false
+subtract_atomization_energy: false
+eval_early_stop_steps: []
+verbose: false
+
+# logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_de_prod5k_eval # overridden per-checkpoint by the launcher
+logging_tcp_client: false
+
+# Paths -- test set matches the training run's eval_db_path.
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+# checkpoint_path is the RESULTS dir for one eval; agent_path is the checkpoint
+# under test. Both are overridden per-checkpoint on the CLI. The defaults below
+# just make the config resolvable standalone.
+checkpoint_path: ${oc.env:AL_ZOO_ROOT,.}/results/de_eval5k/conf_0
+agent_path:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-deep-evidential/full_cp_epoch_250_nnp
+remap: True
+evaluation_config_path: ${checkpoint_path}/evaluation_config.json
+evaluation_metrics_path: ${checkpoint_path}/evaluation_metrics.txt
+results_db_path: ${checkpoint_path}/results.lmdb
+
+# Server parameters -- LIVE DFT worker pool (the Redis host), same as the prod runs.
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - _self_
+  - env: optimization_env.yaml
+  - policy: lbfgs_evaluate.yaml
+  - model: dimenetplusplus_deep_evidential.yaml
+  - actor: actor_deep_evidential.yaml
+  - logger: wandb_logger.yaml
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+atomrefs: [0.0, -0.5024932583661139, 0.0, 0.0, 0.0, 0.0, -37.79809934247253, -54.522414832380626, -74.97667809850873, -99.61446950401614, 0.0, 0.0, 0.0, 0.0, 0.0, -341.13941895023964, -397.9719278356063, -459.98864965660516, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2573.8571719614743, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -297.7564286148722]
+
+seed: 44

@@ -1,25 +1,31 @@
 from .surrogate_oracles import (
-    CatBoostOracle,
     DatasetOracle,
+    DeepEvidentialOracle,
+    EnsembleHeadsOracle,
     EnsembleOracle,
+    LLPRForceOracle,
+    LLPROracle,
     MVEOracle,
     NeuralOracle,
     OpenFFOracle,
+    RandomOracle,
     RdkitOracle,
     SingleFeatureOracle,
 )
-
-from .oracle_calibration import calibrate_threshold_strategy, run_threshold_calibration
+from .llpr_calibration import RatioCalibrator
 
 __all__ = [
     "NeuralOracle",
     "SingleFeatureOracle",
-    "CatBoostOracle",
     "RdkitOracle",
     "OpenFFOracle",
     "EnsembleOracle",
+    "EnsembleHeadsOracle",
     "MVEOracle",
+    "DeepEvidentialOracle",
+    "LLPROracle",
+    "LLPRForceOracle",
+    "RandomOracle",
     "DatasetOracle",
-    "calibrate_threshold_strategy",
-    "run_threshold_calibration",
+    "RatioCalibrator",
 ]

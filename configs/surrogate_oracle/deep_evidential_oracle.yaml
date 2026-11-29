@@ -1,0 +1,15 @@
+_target_: GOLF.uncertainty.surrogate_oracles.DeepEvidentialOracle
+
+# Epistemic (reducible / model) uncertainty drives active-learning selection.
+# The threshold value depends on the trained model's uncertainty scale and
+# must be set manually to a fixed value.
+epistemic_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 0.00001
+
+# Optional: also flag on aleatoric (irreducible) uncertainty.
+# aleatoric_threshold_strategy:
+#   _target_: GOLF.uncertainty.thresholding.FixedThreshold
+#   threshold: 0.00001
+
+verbose: false

@@ -1,0 +1,86 @@
+# FORCE branch of LLPR: like train_GOLF_llpr_prod5k.yaml but acquires on σ_F
+# (per-atom force uncertainty) instead of σ_E.  Everything else is identical.
+
+job_type: GOLF
+
+# --- Active-learning cycle ---------------------------------------------------
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_llpr_force_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on the GPU server) ---------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters -------------------------------------------------------
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  - trainer: llpr_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_llpr.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_llpr.yaml
+  - surrogate_oracle: llpr_force_oracle.yaml
+  - calibration: adaptive_llpr_force
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- LLPR covariance-recompute knobs (read by _llpr_recompute in pipelines.py)
+llpr:
+  enabled: true
+  branch: forces
+  jacobian_chunk_size: 10
+  n_covariance_samples: 10000
+  n_calibration_samples: 10000
+  base_fraction: 0.5
+  covariance_batch_size: 64
+  calibration_method: squared_residuals
+
+# --- Tuned-recipe overrides --------------------------------------------------
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

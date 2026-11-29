@@ -1,0 +1,18 @@
+# Dual-head MVE oracle acquiring on the ENERGY variance head.
+#
+# Only the energy strategy is set: MVEOracle ORs the two criteria when both are
+# present, which would make this run indistinguishable from the force one.
+#
+# The threshold is in units of the per-molecule energy variance, i.e. the SUM of
+# per-atom variances (MVEOracle reduces the energy branch with sum -- see the
+# note there). The trajectory run measured a median molecular sigma_E of
+# ~1.56 meV = 1.56e-3 eV, so a variance around (1.6e-3)^2 ~ 2.6e-6 is the right
+# order. It is a placeholder either way: calibration/adaptive_mve_dual_energy.yaml
+# overwrites it from the measured distribution before the first cycle.
+
+_target_: GOLF.uncertainty.surrogate_oracles.MVEOracle
+
+energy_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 2.6e-6
+verbose: false

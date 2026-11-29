@@ -1,0 +1,11 @@
+# Random acquisition with a different step profile than random_oracle_power.yaml
+# (alpha=1, early-heavy, median s ~ 7). Tests whether WHERE on the trajectory a
+# conformation is taken matters, independent of uncertainty. alpha=-1: P(s) ∝ (s-1), weight grows with the step, median s ~ 35.
+_target_: GOLF.uncertainty.surrogate_oracles.RandomOracle
+
+step_dist: power
+alpha: -1.0
+min_step: 2
+max_step: 50
+seed: ${seed}
+verbose: false

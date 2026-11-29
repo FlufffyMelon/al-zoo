@@ -1,0 +1,71 @@
+# Trainer for the dual-head MVE model: a Gaussian NLL on BOTH branches, so the
+# energy and the force variance heads are fitted at the same time.
+#
+# beta_nll 1.0 on both branches. At exactly 1.0 the 1/variance gradient factor
+# cancels on both sides, so the branch balance is just energy_coef/force_coef --
+# the only setting where the coefficients below mean what they say. Below 1.0 the
+# balance is (energy_coef * sigma_F²)/(force_coef * sigma_E²), a ratio of two
+# independently collapsing variances that nothing pins down; the 30-epoch sweep
+# saw that ratio reach 1.3e7 in favour of forces at beta 0.0 (energy_mae 0.86).
+#
+# Also the best-calibrated arm in that sweep, which is what matters when sigma is
+# the product rather than a by-product: force overconfidence 1.14 at beta 1.0 vs
+# 1.54 at 0.5 and 1.76 at 0.0 (1.0 is ideal), and force-error Spearman 0.701 vs
+# 0.677 / 0.585. Trade-off accepted: beta 0.5 had the better energy at epoch 30.
+#
+# Coefficients: 10:1 toward forces, not default_trainer.yaml's 100:1.
+#
+# At beta_nll 1.0 both branches are MSE-like on their means, so the structural
+# analogue is the plain-loss group (default/ensemble/llpr/openff), all of which
+# run 0.01/1.0. Two things argue for loosening that to 0.1/1.0 here:
+#
+#  - 10:1 is not invented. deep_evidential_trainer.yaml carries it as a
+#    commented-out pair, and gemnet_spice_onecyclelr_trainer.yaml runs 10/100.
+#  - the axes are not equally tight in the 30-epoch sweep. Forces sat at
+#    0.00043-0.00056 against a 0.00036 target, i.e. with headroom, while the
+#    energy floor was ~0.0024 against 0.0013 and oscillating up to 0.02. Spend
+#    some force headroom on the axis that is short.
+#
+# This is the knob to move if the balance is still wrong, and beta_nll 1.0 is
+# what makes moving it predictable: below 1.0 the leftover 1/variance factors
+# set the balance instead, and the number written here means little.
+#
+# lr and schedule are default_trainer.yaml's, matching the energy trainers.
+
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  factor: 0.8
+  patience: 10
+  min_lr: 1.0e-7
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+    target: energy
+    beta_nll: 1.0
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+    target: forces
+    beta_nll: 1.0
+  reduction: "mean"
+
+energy_loss_coef: 0.1
+force_loss_coef: 1.0
+batch_size: ${batch_size}
+clip_value: 1.0

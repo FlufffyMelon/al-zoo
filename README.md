@@ -1,225 +1,161 @@
-# (ICLR2024 Poster) Gradual Optimization Learning for Conformational Energy Minimization
+# al-zoo
 
-<p align="left">
-  <a href="https://github.com/psf/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a> <a href="https://openreview.net/forum?id=FMMF1a9ifL"><img alt="Openreview" src="https://img.shields.io/badge/review-OpenReview-red"></a> <a href="https://arxiv.org/abs/2311.06295"><img alt="Paper URL" src="https://img.shields.io/badge/arxiv-2311.06295-blue"></a>
-</p>
+**al-zoo** is a benchmark of active-learning (AL) strategies for molecular
+geometry optimization with neural network potentials (NNPs), built on the
+[GOLF](https://github.com/AIRI-Institute/GOLF) code base. Five AL methods —
+mean-variance estimation (MVE), deep evidential regression, an ensemble of
+prediction heads, last-layer Laplace (LLPR), and the force-field-guided GOLF —
+fine-tune a DimeNet++ model pretrained on the
+[nablaDFT](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01203) dataset by
+querying DFT energies and forces along the model's own optimization
+trajectories; every method is paired with a random-sampling control at the
+same DFT budget. al-zoo is the code behind the paper *"Active learning does
+not outperform random sampling for molecular geometry optimization with neural
+network potentials"* (DOI: `[TODO: paper DOI]`).
 
-This repository is the official implementation of the paper:
-> Tsypin, A., Ugadiarov, L. A., Khrabrov, K., Telepov, A., Rumiantsev, E., Skrynnik, A., ... & Kadurin, A. (2023, October). <br>
-> **Gradual Optimization Learning for Conformational Energy Minimization.** <br>
-> In The Twelfth International Conference on Learning Representations.
+**Data.** The run outputs (per-conformation evaluations, uncertainty dumps,
+DFT reference trajectories), the resolved run configurations, and all derived
+data tables are archived in the data deposit: `[TODO: Zenodo deposit DOI]`.
+Heavy artifacts — the LMDB datasets and model checkpoints — are not part of
+this repository; see [Reproducing a paper run](#reproducing-a-paper-run).
 
-**Experiments and results on the [SPICE](https://www.nature.com/articles/s41597-022-01882-6) dataset can be found in the "GOLF-SPICE" branch.**
+## Installation
 
-<table border="1" class="dataframe">
-   <thead>
-      <tr style="text-align: center;">
-         <th>Model</th>
-         <th>$\overline{\text{pct}}_T (\%) \uparrow$</th>
-         <th>$\text{pct}_{\text{div}} (\%) \downarrow$</th>
-         <th>$\overline{E^{\text{res}}}_T\tiny{\text{(kc/mol)}}\downarrow$</th>
-         <th>$\text{pct}_{\text{success}} (\%) \uparrow$</th>
-         <th>$\text{COV} (\%) \uparrow$ </th>
-         <th>$\text{MAT} (\text{&#8491}) \downarrow $</th>
-      </tr>
-   </thead>
-   <tbody>
-      <tr>
-         <td><i>RDKit</i></td>
-         <td><i>$84.92 \pm 10.6$</i></td>
-         <td><i>$\mathbf{0.05}$</i></td>
-         <td><i>$5.5$</i></td>
-         <td><i>$4.1$</i></td>
-         <td><i>$62.24$</i></td>
-         <td><i>$0.509$</i></td>
-      </tr>
-      <tr>
-         <td><i>Torsional Diffusion</i></td>
-         <td><i>$25.63 \pm 21.4$</i></td>
-         <td><i>$46.9$</i></td>
-         <td><i>$33.8$</i></td>
-         <td><i>$0.0$</i></td>
-         <td><i>$11.3$</i></td>
-         <td><i>$1.333$</i></td>
-      </tr>
-      <tr>
-         <td><i>ConfOpt</i></td>
-         <td><i>$36.48 \pm 23.0$</i></td>
-         <td><i>$84.5$</i></td>
-         <td><i>$27.9$</i></td>
-         <td><i>$0.2$</i></td>
-         <td><i>$19.88$</i></td>
-         <td><i>$1.05$</i></td>
-      </tr>
-      <tr>
-         <td><i>Uni-Mol+</i></td>
-         <td><i>$62.20 \pm 17.2$</i></td>
-         <td><i>$2.8$</i></td>
-         <td><i>$18.6$</i></td>
-         <td><i>$0.2$</i></td>
-         <td><i>$68.79$</i></td>
-         <td><i>$0.407$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{baseline}}$</i></td>
-         <td><i>$76.8 \pm 22.4$</i></td>
-         <td><i>$7.5$</i></td>
-         <td><i>$8.6$</i></td>
-         <td><i>$8.2$</i></td>
-         <td><i>$65.22$</i></td>
-         <td><i>$0.482$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{rdkit}}$</i></td>
-         <td><i>$93.09 \pm 11.9$</i></td>
-         <td><i>$3.8$</i></td>
-         <td><i>$2.8$</i></td>
-         <td><i>$35.4$</i></td>
-         <td><i>$71.6$</i></td>
-         <td><i>$0.426$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{traj-10k}}$</i></td>
-         <td><i>$95.3 \pm 7.3$ </i></td>
-         <td><i>$4.5$</i></td>
-         <td><i>$2.0$</i></td>
-         <td><i>$37.0$</i></td>
-         <td><i>$70.55$</i></td>
-         <td><i>$0.440$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{traj-100k}}$</i></td>
-         <td><i>$96.3 \pm 9.8$</i></td>
-         <td><i>$2.9$</i></td>
-         <td><i>$1.5$</i></td>
-         <td><i>$52.7$</i></td>
-         <td><i>$71.43$</i></td>
-         <td><i>$0.432$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{traj-500k}}$</i></td>
-         <td><i>$98.4 \pm 9.2$</i></td>
-         <td><i>$1.8$</i></td>
-         <td><i>$\mathbf{0.5}$</i></td>
-         <td><i>$73.4$</i></td>
-         <td><i>$72.15$</i></td>
-         <td><i>$0.442$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{GOLF-1k}}$</i></td>
-         <td><i>$98.5 \pm 5.3$</i></td>
-         <td><i>$3.6$</i></td>
-         <td><i>$1.1$</i></td>
-         <td><i>$62.9$</i></td>
-         <td><i></i>$76.54$</td>
-         <td><i>$\mathbf{0.349}$</i></td>
-      </tr>
-      <tr>
-         <td><i>$f^{\text{GOLF-10k}}$</i></td>
-         <td><i>$\mathbf{99.4 \pm 5.2}$</i></td>
-         <td><i>$2.4$</i></td>
-         <td><i>$\mathbf{0.5}$</i></td>
-         <td><i>$\mathbf{77.3}$</i></td>
-         <td><i>$\mathbf{76.84}$</i></td>
-         <td><i>$0.355$</i></td>
-      </tr>
-   </tbody>
-</table>
-
-## Training the NNP baseline
-1. Set up environment on the GPU machine.
-   ```
-   # On the GPU machine
-   conda create -y -n GOLF_env python=3.9
-   conda activate GOLF_env
-   conda install pytorch pytorch-cuda=12.1 -c pytorch -c nvidia
-   conda install pyg -c pyg
-   conda install  psi4 -c psi4
-   python -m pip install -r requirements.txt
-   ```
-2. Download training dataset $\mathcal{D}_0$ and evaluation dataset $\mathcal{D}\_{\text{test}}$
-   ```
-   mkdir data && cd data
-   wget https://sc.link/FpEvS -O D-0.db
-   wget https://sc.link/W6RUA -O D-test.db
-   cd ../
-   ```
-4. Train baseline PaiNN model
-   ```
-   cd scripts/train
-   ./run_training_baseline.sh <cuda_device_number>
-   ```
-   Running this script will create a folder in the specified `log_dir` directory (we use "./results" in our configs and scripts). The name of the folder is specified by the `exp_name` hyperparameter. The folder will contain checkpoints, a metrics file and a config file with hyperparameters.
-
-## Training the NNP on optimization trajectories
-1. Set up environment on the GPU machine like in [the first section](#training-the-nnp-baseline)
-2. Download optimization trajectories datasets.
-   ```
-   cd data
-   wget https://sc.link/ZQRiV -O D-traj-10k.db
-   wget https://sc.link/Z0ebo -O D-traj-100k.db
-   wget https://sc.link/hj1JX -O D-traj-500k.db
-   cd ../
-   ```
-3. Train PaiNN.
-   ```
-   cd scripts/train
-   ./run_training_trajectories-10k.sh <cuda_device_number>
-   ./run_training_trajectories-100k.sh <cuda_device_number>
-   ./run_training_trajectories-500k.sh <cuda_device_number>
-   ```
-
-## Training NNPs with GOLF
-
-### Distributed Gradient Calculation with Psi4
-To speed up the training, we parallelize DFT computations using several CPU-rich machines. The training of the NNP takes place on the parent machine with a GPU.
-1. Set up environment on the GPU machine like in [the first section](#training-the-nnp-baseline)
-1. Log in to CPU-rich machines. They must be accessible via `ssh`.
-2. Set up environments on CPU-rich machines.
-   ```
-   # On CPU rich machines
-   git clone https://github.com/AIRI-Institute/GOLF
-   cd GOLF/scripts
-   ./setup_host.sh n_ports ports_range_begin
-   ```
-   Here, `n_ports` denotes number of workers on a CPU-rich machine, and `ports_range_begin` denotes the starting port numbers for workers. Workers calculate energies and forces using `psi4` for newly generated conformations. For example, `./setup_host.sh 24 20000` will launch a total of 48 workers listening to ports `20000, ... , 20023`. You can change the `ports_range_begin` in `env/dft.py`.
-   
-   By default we assume that each worker uses 4 CPU-cores (can be changed in `env/dft_worker.py`, line 22) which means that `n_ports` must be less or equal to `total_cpu_number / 4`.
-4. Add ip addresses of CPU rich machines to a text file. We use `env/host_names.txt`.
-
-### Training with GOLF
-Train PaiNN with GOLF.
-```
-cd scripts/train
-./run_training_GOLF-10k.sh <cuda_device_number>
+```bash
+conda env create -f environment.yml   # training / evaluation environment
+conda activate al_zoo
 ```
 
-## Evaluating NNPs
-The evaluation can be done with or without `psi4` energy estimation for NNP-optimization trajectories. The argument 'eval_early_stop_steps' controls for which conformations in the optimization trajectory to evaluate energy/forces with `psi4`. For example, setting `eval_early_stop_steps` to an empty list will result in no additional `psi4` energy estimations, and setting it  to `[1 2 3 5 8 13 21 30 50 75 100]` will result in 13 additional energy evaluations for each conformation in evaluation dataset. Note that in order to compute the $\overline{pct}_T$, optimal energies obtained with the genuine oracle $\mathcal{O}$ must be available. In our work, `psi4.optimize` with spherical representation of the molecule was used (approximately 30 steps until convergence).
+The DFT backend runs [psi4](https://psicode.org/) and lives in a separate,
+lightweight environment on the worker machines:
 
-In this repo, we provide NNPs pre-trained on different datasets and with GOLF in the `checkpoints` directory:
-   - $f^{\text{baseline}}$  (`checkpoints/baseline-NNP/NNP_checkpoint`)
-   - $f^{\text{traj-10k}}$ (`checkpoints/traj-10k/NNP_checkpoint`)
-   - $f^{\text{traj-100k}}$ (`checkpoints/traj-100k/NNP_checkpoint`)
-   - $f^{\text{traj-500k}}$ (`checkpoints/trak-500k/NNP_checkpoint`)
-   - $f^{\text{GOLF-1k}}$ (`checkpoints/GOLF-1k/NNP_checkpoint`)
-   - $f^{\text{GOLF-10k}}$ (`checkpoints/GOLF-10k/NNP_checkpoint`)
-
-For example, to evaluate GOLF-10k and additionally calculate `psi4` energies/forces along the optimization trajectory, run:
+```bash
+conda env create -f deploy/worker_env.yml   # psi4 from conda-forge
+# or: ./scripts/install_env.sh
 ```
-python evaluate_batch_dft.py --checkpoint_path checkpoints/GOLF-10k --agent_path NNP_checkpoint_actor --n_parallel 240 --n_workers_per_node 24 --conf_number -1 --host_file_path env/host_names.txt --eval_db_path data/GOLF_test.db --timelimit 100 --terminate_on_negative_reward False --reward dft --minimize_on_every_step False --eval_early_stop_steps 1 2 3 5 8 13 21 30 50 75 100
-```
-Make sure that `n_workers_per_node` is equal to the number of workers on each CPU-rich machine. Setting `n_workers_per_node` to a larger number will result in optimization failures. If you wish to only evaluate the last state in each optimization trajectory, set `timelimit` and `eval_early_stop_steps` to the same number: `--timelimit T --eval_early_stop_steps T`.
 
-After the evaluation is finished, an `evaluation_metrics.json` file with per-step metrics will be created. Each record in `evaluation_metrics.json` describes optimization statistics for a single conformation and contains such metrics as: forces/energies MSE, percentage of optimized energy, predicted and ground-truth energies, etc. The final NNP-optimized conformations are stored in `results.db` database.
+No GPU is needed for the paper table / figure scripts — any environment with
+`pandas`, `matplotlib`, `pyarrow` works.
 
-## Citation
-To cite this work, please use:
+## Quickstart
+
+### Run one AL loop
+
+```bash
+# single GPU:
+python run.py --config-name train_GOLF_mve_prod5k.yaml
+# multi-GPU (torchrun):
+./scripts/training/run.sh 0,1 train_GOLF_mve_prod5k.yaml
 ```
-@inproceedings{tsypin2023gradual,
-  title={Gradual Optimization Learning for Conformational Energy Minimization},
-  author={Tsypin, Artem and Ugadiarov, Leonid Anatolievich and Khrabrov, Kuzma and Telepov, Alexander and Rumiantsev, Egor and Skrynnik, Alexey and Panov, Aleksandr and Vetrov, Dmitry P and Tutubalina, Elena and Kadurin, Artur},
-  booktitle={The Twelfth International Conference on Learning Representations},
-  year={2023}
+
+The nine `configs/train_GOLF_*_prod5k.yaml` files are the paper's production
+runs (MVE / deep evidential / ensemble of heads / LLPR / OpenFF-GOLF and their
+random-sampling controls; the off-paper ablations stay in `configs/` as well).
+A run needs:
+
+- **Datasets.** `db_path` / `eval_db_path` point to LMDBs described below
+  ([Reproducing a paper run](#reproducing-a-paper-run)).
+- **A DFT backend.** The active-learning loop requests energies/forces through
+  a Redis queue served by psi4 workers: start the queue with
+  `./scripts/run_server.sh` on the GPU machine, deploy workers with
+  `deploy/deploy_workers.sh`, and point the configs at it. Alternatively,
+  `configs/genuine_oracle/dataset_genuine_oracle.yaml` reads labels from a
+  precomputed LMDB instead of calling DFT.
+- **A pretrained baseline checkpoint** (`load_baseline` in the config).
+
+Paths and the Redis endpoint are parameterized:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AL_ZOO_ROOT` | `.` | root for `db_path`, `eval_db_path`, `log_dir`, `load_baseline` paths |
+| `REDIS_HOST` | `localhost` | Redis queue of the DFT worker pool |
+| `WANDB_API_KEY` / `WANDB_MODE` | — | wandb login; the paper's cluster runs used `WANDB_MODE=offline` |
+
+### Evaluate a checkpoint
+
+```bash
+python run.py --config-name evaluate_mve_prod5k.yaml
+```
+
+`configs/evaluate_*_prod5k.yaml` reproduce the paper's evaluations of the AL
+checkpoints against the DFT oracle; `configs/evaluate_neural.yaml` and
+`configs/evaluate_baseline.yaml` evaluate an NNP against stored labels without
+any DFT calls.
+
+### Regenerate a paper table or figure
+
+The scripts in `paper/tables/` and `paper/figures/` rebuild every table and
+figure of the article from the CSVs of the data deposit. Unpack the deposit at
+the repository root as `paper_data/al_paper_data_<date>/`, then for example:
+
+```bash
+python paper/tables/table1_baselines.py     # Table 1
+python paper/figures/fig4_random.py         # Fig. 4
+```
+
+The scripts write their output into the sibling directory
+`../AL_for_optim_bench/{tables,figures}/` (the layout used while writing the
+manuscript) — create it once, or adjust the `OUT` constant at the top of a
+script. Intermediate CSVs computed from the deposit are checked in under
+`paper/derived/`; `paper/derive_*.py` rebuild them.
+
+## Reproducing a paper run
+
+Each `*_prod5k.yaml` config corresponds to one run of the paper; the data
+deposit contains, for every run, the fully resolved Hydra config
+(`configs_resolved/`), per-cycle metrics, replay buffers and the evaluation
+results. To rerun from scratch you additionally need:
+
+1. **The training dataset** — the nablaDFT "large" train split with forces
+   (`data/train_large_fn10.lmdb`) and the evaluation set
+   (`data/test_trajectories_initial.lmdb`). Build them with the
+   `scripts/utils/*lmdb*.py` helpers from a
+   [nablaDFT](https://github.com/AIRI-Institute/nablaDFT) download
+   (`pip install nabladft`); the deposit's `dataset_composition.csv` and
+   `dataset_filter_stats.json` document the exact composition and filtering
+   (force-norm cap `fn10`, test trajectories of the 2000-molecule test set).
+2. **A pretrained baseline checkpoint** — train one with the
+   `configs/train_baseline_*.yaml` configs (Table S1 of the paper lists the
+   exact training details; `baseline_training_runs.csv` in the deposit logs
+   the wall time), or take it from the data deposit if provided there.
+
+## Repository layout
+
+```
+GOLF/               the package: env, models (incl. uncertainty heads), AL pipelines
+configs/            Hydra configs; the paper's runs are the *_prod5k.yaml files
+distributed_dft/    Redis-based psi4 DFT worker pool (server, worker, reaper)
+deploy/             worker deployment (hosts.ini template, worker conda env)
+scripts/
+  training/         per-run launchers (torchrun wrapper + one launcher per paper run)
+  dft_lbfgs/        DFT-LBFGS recompute of the reference trajectories
+  utils/            dataset-building and analysis helpers
+  analyze_uncertainty/  post-hoc uncertainty analysis of checkpoints
+paper/
+  tables/           scripts that produce the article's tables
+  figures/          scripts that produce the article's figures
+  derive_*.py       derive the intermediate CSVs in paper/derived/ from the deposit
+  derived/          intermediate CSVs consumed by the table/figure scripts
+environment.yml     training / evaluation environment (exact paper-run pins)
+deploy/worker_env.yml   psi4 worker environment
+```
+
+## License and citation
+
+The code is released under the [MIT license](LICENSE). al-zoo builds on the
+MIT-licensed [GOLF](https://github.com/AIRI-Institute/GOLF) implementation of
+Tsypin et al., ICLR 2024; the original copyright notice is preserved in the
+license file.
+
+If you use al-zoo in your work, please cite:
+
+```bibtex
+@article{semenchuk2026alzoo,
+  title   = {Active learning does not outperform random sampling for molecular
+             geometry optimization with neural network potentials},
+  author  = {Semenchuk, Alexey and Tsypin, Artem and Khrabrov, Kuzma and Kadurin, Artur},
+  journal = {Journal of Cheminformatics},
+  year    = {2026},
+  doi     = {TODO: paper DOI}
 }
 ```

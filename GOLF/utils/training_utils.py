@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from omegaconf import DictConfig
 
-JOB_TYPES = ["train_baseline", "evaluate", "GOLF", "GOLF_integrated"]
+JOB_TYPES = ["train_baseline", "evaluate", "GOLF"]
 
 
 def validate_uncertainty_config(cfg: DictConfig) -> None:
@@ -79,13 +79,10 @@ def check_cfg_parameters(cfg: DictConfig):
                 raise FileNotFoundError(
                     f"LR scheduler not found at {lr_scheduler_path}"
                 )
-    # Validate uncertainty config for GOLF / GOLF_integrated job with NeuralOracle
-    if cfg.job_type in ("GOLF", "GOLF_integrated"):
+    # Validate uncertainty config for GOLF job with NeuralOracle
+    if cfg.job_type == "GOLF":
         surrogate_target = cfg.get("surrogate_oracle", {}).get("_target_", "")
-        if (
-            "SingleFeatureOracle" in surrogate_target
-            or "CatBoostOracle" in surrogate_target
-        ):
+        if "SingleFeatureOracle" in surrogate_target:
             validate_uncertainty_config(cfg)
     if cfg.job_type == "evaluate":
         if not cfg.resume:

@@ -19,7 +19,7 @@ train_dataset:
   rank: ${to_int:${oc.env:RANK}}
   world_size: ${to_int:${oc.env:WORLD_SIZE}}
   subtract_atomization_energy: false
-  number_of_base_dataset_samples: 40000
+  number_of_base_dataset_samples: 10000 # 40000
   replay_buffer_sample_pct: 0.5
   shuffle: true
   seed: ${seed}

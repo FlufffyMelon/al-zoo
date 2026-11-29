@@ -155,12 +155,47 @@ class L1MoleculewiseLoss(BaseLoss):
 
 class NLLLossMVE(BaseLoss):
     """
-    Computes the negative log likelihood loss per atom, then groups atoms by molecule via scatter,
-    returning one loss value per molecule. Return mean loss per molecule.
+    Gaussian negative log likelihood against an MVE variance head. Returns one
+    loss value per molecule; no final reduction is performed.
 
-    This implementation assumes a single scalar variance per atom that represents
-    the uncertainty in the energy or force magnitude.
+    ``target="forces"`` matches a per-atom isotropic variance against the 3D
+    force residual, then averages over the atoms of each molecule.
+
+    ``target="energy"`` matches the per-molecule energy residual against the
+    SUM of the per-atom energy variances. The sum is the right reduction
+    because the predicted energy is itself a sum of per-atom contributions, so
+    treating those contributions as independent makes the molecular variance
+    additive. This mirrors ``energy_variance_sum`` in
+    scripts/utils/compute_uncertainty.py.
+
+    ``beta_nll`` enables the beta-NLL weighting of Seitzer et al. (ICLR 2022):
+    each sample's NLL is scaled by a detached ``variance ** beta_nll``. The
+    gradient of the raw NLL w.r.t. the mean carries a 1/variance factor, so as
+    the variance head shrinks, the branch's effective weight grows without
+    bound and starves whatever else shares the objective. beta_nll=1 cancels
+    that factor exactly (mean trains as if under MSE, variance still fits the
+    residual); 0 is the raw NLL. Default 0.0 keeps existing configs unchanged.
     """
+
+    def __init__(
+        self,
+        target: Literal["forces", "energy"] = "forces",
+        beta_nll: float = 0.0,
+    ):
+        super().__init__()
+        assert target in ("forces", "energy"), (
+            f"target must be 'forces' or 'energy', got {target!r}"
+        )
+        assert 0.0 <= beta_nll <= 1.0, f"beta_nll must be in [0, 1], got {beta_nll}"
+        self.target = target
+        self.beta_nll = beta_nll
+
+    def _apply_beta_nll(
+        self, losses: torch.Tensor, variance: torch.Tensor
+    ) -> torch.Tensor:
+        if self.beta_nll == 0.0:
+            return losses
+        return losses * variance.detach() ** self.beta_nll
 
     def forward(
         self,
@@ -169,38 +204,49 @@ class NLLLossMVE(BaseLoss):
         batch: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        assert ("forces_variance" or "energy_variance") in kwargs, (
-            "forces_variance is required for NLLLossMVE"
-        )
+        num_molecules = batch.max().item() + 1
 
-        # Get scalar variance for each atom
-        if "forces_variance" in kwargs:
-            clamped_variance = torch.clamp(
-                kwargs["forces_variance"], min=1e-8
-            )  # Shape [num_atoms]
-        elif "energy_variance" in kwargs:
-            clamped_variance = torch.clamp(
-                kwargs["energy_variance"], min=1e-8
-            )  # Shape [num_atoms]
-        else:
-            raise ValueError(
-                "Either forces_variance or energy_variance must be provided"
+        if self.target == "energy":
+            assert "energy_variance" in kwargs, (
+                "energy_variance is required for NLLLossMVE(target='energy'); "
+                "set return_energy_variance=True on the model"
             )
+            mol_variance = torch.clamp(
+                scatter(
+                    kwargs["energy_variance"],
+                    batch,
+                    dim=0,
+                    dim_size=num_molecules,
+                    reduce="sum",
+                ),
+                min=1e-8,
+            )  # Shape [num_molecules]
+            mol_losses = 0.5 * torch.log(2 * torch.pi * mol_variance) + (
+                target - pred
+            ) ** 2 / (2 * mol_variance)
+            return self._apply_beta_nll(mol_losses, mol_variance)
+
+        assert "forces_variance" in kwargs, (
+            "forces_variance is required for NLLLossMVE(target='forces'); "
+            "set return_force_variance=True on the model"
+        )
+        clamped_variance = torch.clamp(
+            kwargs["forces_variance"], min=1e-8
+        )  # Shape [num_atoms]
 
         # TODO: Fix torch.linalg.vector_norm -> MSE
         # Compute NLL per atom
         atom_losses = 0.5 * torch.log(
             2 * torch.pi * clamped_variance
         ) + torch.linalg.vector_norm(target - pred, dim=1) ** 2 / (2 * clamped_variance)
-
-        # Get number of unique molecules in the batch
+        atom_losses = self._apply_beta_nll(atom_losses, clamped_variance)
 
         # Gather atoms to their respective molecules and compute mean per molecule
         mol_losses = scatter(
             atom_losses,
             batch,
             dim=0,
-            dim_size=batch.max().item() + 1,
+            dim_size=num_molecules,
             reduce="mean",
         )
 
@@ -220,13 +266,35 @@ class NLLLossDeepEvidential(BaseLoss):
           + log(Γ(α) / Γ(α + 1/2))
           + λ * |F - γ_F| * (2*ν + α)
 
+    ``target="energy"`` applies the identical NIG likelihood to the scalar
+    energy residual instead, consuming the per-MOLECULE nu/alpha/beta emitted
+    by DimeNetPlusPlusDeepEvidential(evidential_target="energy"). Nothing is
+    scattered in that branch because the loss is already per-molecule.
+
     Args:
         lambda_reg: Regularization coefficient (default: 0.2)
+        target: which residual the evidential parameters describe
+        beta_nll: beta-NLL exponent, as in NLLLossMVE. The NIG likelihood has
+            the same 1/variance gradient scaling on the mean, so the loss is
+            scaled by a detached ``(beta / (alpha - 1)) ** beta_nll`` — that
+            ratio is the NIG aleatoric variance, the analogue of MVE's sigma².
+            Default 0.0 leaves the raw NIG likelihood untouched.
     """
 
-    def __init__(self, lambda_reg: float = 0.2):
+    def __init__(
+        self,
+        lambda_reg: float = 0.2,
+        target: Literal["forces", "energy"] = "forces",
+        beta_nll: float = 0.0,
+    ):
         super().__init__()
+        assert target in ("forces", "energy"), (
+            f"target must be 'forces' or 'energy', got {target!r}"
+        )
+        assert 0.0 <= beta_nll <= 1.0, f"beta_nll must be in [0, 1], got {beta_nll}"
         self.lambda_reg = lambda_reg
+        self.target = target
+        self.beta_nll = beta_nll
 
     def forward(
         self,
@@ -240,21 +308,26 @@ class NLLLossDeepEvidential(BaseLoss):
         assert "alpha" in kwargs, "alpha is required for NLLLossDeepEvidential"
         assert "beta" in kwargs, "beta is required for NLLLossDeepEvidential"
 
-        nu = kwargs["nu"]  # Shape [num_atoms]
-        alpha = kwargs["alpha"]  # Shape [num_atoms]
-        beta = kwargs["beta"]  # Shape [num_atoms]
+        # Shape [num_atoms] when target="forces", [num_molecules] when "energy"
+        nu = kwargs["nu"]
+        alpha = kwargs["alpha"]
+        beta = kwargs["beta"]
 
         # Clamp parameters for numerical stability
         nu = torch.clamp(nu, min=1e-9)
         alpha = torch.clamp(alpha, min=1.0 + 1e-9)  # α must be > 1
         beta = torch.clamp(beta, min=1e-9)
 
-        # Compute squared error per atom: (F - γ_F)² summed over 3D
-        # pred and target have shape [num_atoms, 3]
-        squared_error = torch.sum((target - pred) ** 2, dim=-1)  # Shape [num_atoms]
+        if self.target == "energy":
+            # pred and target have shape [num_molecules]
+            squared_error = (target - pred) ** 2
+        else:
+            # Compute squared error per atom: (F - γ_F)² summed over 3D
+            # pred and target have shape [num_atoms, 3]
+            squared_error = torch.sum((target - pred) ** 2, dim=-1)  # Shape [num_atoms]
 
-        # Compute L1 error magnitude per atom
-        l1_error = torch.sqrt(squared_error + 1e-9)  # Shape [num_atoms]
+        # Compute L1 error magnitude
+        l1_error = torch.sqrt(squared_error + 1e-9)
 
         # Compute the NLL terms
         # Term 1: 1/2 * log(π/ν)
@@ -273,13 +346,19 @@ class NLLLossDeepEvidential(BaseLoss):
         # Term 5 (regularization): λ * |F - γ_F| * (2*ν + α)
         term5 = self.lambda_reg * l1_error * (2 * nu + alpha)
 
-        # Total NLL per atom
-        atom_losses = term1 + term2 + term3 + term4 + term5
+        losses = term1 + term2 + term3 + term4 + term5
+
+        if self.beta_nll > 0.0:
+            aleatoric_variance = beta / (alpha - 1.0)
+            losses = losses * aleatoric_variance.detach() ** self.beta_nll
+
+        if self.target == "energy":
+            return losses
 
         # Gather atoms to their respective molecules and compute mean per molecule
         num_molecules = batch.max().item() + 1
         mol_losses = scatter(
-            atom_losses,
+            losses,
             batch,
             dim=0,
             dim_size=num_molecules,

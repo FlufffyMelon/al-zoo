@@ -10,9 +10,8 @@ import wandb
 import redis
 import json
 from GOLF.data import collect_new_conformations
-from GOLF.uncertainty import run_threshold_calibration, NeuralOracle, CatBoostOracle
-from GOLF.uncertainty.catboost.training import retrain_catboost_step
-from GOLF.uncertainty.diversity_selection import DiversitySelector
+from GOLF.uncertainty import NeuralOracle
+from GOLF.uncertainty.calibration import calibrate_threshold, apply_calibrated_threshold
 from GOLF.evaluate import evaluate_during_training
 from GOLF.utils import recollate_batch
 from hydra.utils import instantiate
@@ -33,6 +32,221 @@ from .utils import (
     write_to_db,
 )
 from distributed_dft.golf_client import add_task, get_result
+
+
+def _llpr_recompute(
+    cfg,
+    actor,
+    train_dataset,
+    local_rank: int,
+    world_size: int,
+    logger,
+    iteration: int,
+) -> None:
+    """Per-cycle LLPR covariance recompute + α calibration.
+
+    Both the covariance set and the held-out calibration set are stratified
+    mixtures of the base LMDB and the replay buffer, and are disjoint from each
+    other. For most of the run the replay buffer is smaller than its nominal
+    share, so whatever it cannot supply is topped up from the base dataset —
+    each set therefore always reaches its target size and always contains both
+    sources.
+
+    Sequence (all ranks participate):
+      1. Draw the two disjoint stratified splits.
+      2. Reset and accumulate the covariance, sharded across ranks.
+      3. All-reduce, then compute the auto-regularised Cholesky.
+      4. Reset α to 1 and recalibrate it on the held-out split.
+
+    Config keys read from ``cfg.llpr.*``:
+      * ``branch``                str   (default "energy") — "energy" or "forces"
+      * ``jacobian_chunk_size``   int   (default 0) — feature components per backward
+                                         (forces branch only; 0 = all at once)
+      * ``n_covariance_samples``  int   (default 10000)
+      * ``n_calibration_samples`` int   (default 10000)
+      * ``base_fraction``         float (default 0.5) — target base share
+      * ``covariance_batch_size`` int   (default 64)
+      * ``calibration_method``    str   (default "squared_residuals")
+    """
+    from GOLF.GOLF_actor import ActorLLPR
+
+    if not isinstance(actor, ActorLLPR):
+        return  # safety guard — only run for LLPR actors
+
+    llpr_cfg = cfg.llpr
+    branch = str(llpr_cfg.get("branch", "energy"))
+    jac_chunk = int(llpr_cfg.get("jacobian_chunk_size", 0))
+    if branch not in ("energy", "forces"):
+        raise ValueError(f"[LLPR] Unknown branch {branch!r}; must be 'energy' or 'forces'")
+    n_cov = int(llpr_cfg.get("n_covariance_samples", 10000))
+    n_cal = int(llpr_cfg.get("n_calibration_samples", 10000))
+    base_fraction = float(llpr_cfg.get("base_fraction", 0.5))
+    cov_batch_size = int(llpr_cfg.get("covariance_batch_size", 64))
+    cal_method = str(llpr_cfg.get("calibration_method", "squared_residuals"))
+
+    # The env holds at most batch_size (== n_parallel) molecules at a time, so
+    # samples must be fetched in chunks of at most that size.
+    fetch_chunk = min(cov_batch_size, int(train_dataset.batch_size))
+
+    env_length = train_dataset.env.get_db_length()
+    rb_size = train_dataset.replay_buffer.size
+    total = n_cov + n_cal
+
+    # Replay supplies its target share if it can; the base dataset covers the
+    # remainder, which is what tops both splits back up to their target sizes.
+    n_replay_total = min(rb_size, int(round(total * (1.0 - base_fraction))))
+    n_base_total = min(env_length, total - n_replay_total)
+    if n_base_total + n_replay_total == 0:
+        if local_rank == 0:
+            print("[LLPR] No samples available for covariance; skipping.")
+        return
+
+    cov_share = n_cov / total
+    n_base_cov = int(round(n_base_total * cov_share))
+    n_replay_cov = int(round(n_replay_total * cov_share))
+
+    rng = np.random.default_rng(seed=42 + iteration)
+    # 1-based LMDB indices, matching _fetch_env_samples
+    base_idx = rng.choice(env_length, size=n_base_total, replace=False) + 1
+    replay_idx = (
+        rng.choice(rb_size, size=n_replay_total, replace=False)
+        if n_replay_total > 0
+        else np.array([], dtype=np.int64)
+    )
+    base_cov_idx, base_cal_idx = base_idx[:n_base_cov], base_idx[n_base_cov:]
+    replay_cov_idx, replay_cal_idx = (
+        replay_idx[:n_replay_cov],
+        replay_idx[n_replay_cov:],
+    )
+
+    if local_rank == 0:
+        print(
+            f"[Iteration {iteration}] LLPR recompute (branch={branch}): "
+            f"cov={len(base_cov_idx)}base+{len(replay_cov_idx)}replay, "
+            f"cal={len(base_cal_idx)}base+{len(replay_cal_idx)}replay, "
+            f"replay_buffer_size={rb_size}, cal_method={cal_method}"
+        )
+
+    def _iter_batches(base_indices, replay_indices, shard: bool):
+        """Yield batches drawn from both sources, optionally sharded by rank."""
+        chunks = [
+            ("base", base_indices[s : s + fetch_chunk])
+            for s in range(0, len(base_indices), fetch_chunk)
+        ] + [
+            ("replay", replay_indices[s : s + fetch_chunk])
+            for s in range(0, len(replay_indices), fetch_chunk)
+        ]
+        if shard and world_size > 1:
+            chunks = chunks[local_rank::world_size]
+        for source, chunk in chunks:
+            if len(chunk) == 0:
+                continue
+            samples = (
+                train_dataset._fetch_env_samples(chunk)
+                if source == "base"
+                else train_dataset._fetch_buffer_samples(chunk)
+            )
+            yield train_dataset._prepare_batch(samples)
+
+    actor.eval()
+
+    if branch == "energy":
+        # --- Covariance: sharded across ranks, then all-reduced ---------------
+        actor.reset_covariance()
+        with torch.no_grad():
+            for batch in _iter_batches(base_cov_idx, replay_cov_idx, shard=True):
+                actor.accumulate_covariance(batch)
+        actor.finalize_covariance(distributed=(world_size > 1))
+        actor.compute_cholesky()
+
+        # --- α on the held-out split. Every rank runs the full split so that all
+        # ranks end up with an identical multiplier without extra communication.
+        actor.reset_multiplier()
+        residuals, uncertainties = [], []
+        with torch.no_grad():
+            for batch in _iter_batches(base_cal_idx, replay_cal_idx, shard=False):
+                output = actor(batch)
+                if output.get("energy_uncertainty", None) is None:
+                    break  # should not happen once the Cholesky is ready
+                residuals.append(
+                    output["energy"].detach().cpu() - batch.energy.detach().cpu()
+                )
+                uncertainties.append(output["energy_uncertainty"].detach().cpu())
+
+        n_calibrated = int(sum(r.numel() for r in residuals))
+        if residuals:
+            actor.calibrate_multiplier(
+                torch.cat(residuals, dim=0),
+                torch.cat(uncertainties, dim=0),
+                method=cal_method,
+                # Every rank walked the identical held-out split above, so the
+                # statistics are already the same everywhere — reducing them would
+                # only add a collective (and NCCL cannot reduce these CPU tensors).
+                distributed=False,
+            )
+
+    else:  # branch == "forces"
+        # --- Force covariance: sharded across ranks, then all-reduced ---------
+        actor.reset_force_covariance()
+        # accumulate_force_covariance calls compute_feature_jacobian which is
+        # decorated @torch.enable_grad() and re-enables grad internally, so the
+        # outer no_grad wrapper is harmless but kept for consistency.
+        with torch.no_grad():
+            for batch in _iter_batches(base_cov_idx, replay_cov_idx, shard=True):
+                actor.accumulate_force_covariance(batch, chunk_size=jac_chunk)
+        actor.finalize_force_covariance(distributed=(world_size > 1))
+        actor.compute_force_cholesky()
+
+        # --- α_F on the held-out split, per force component (flat) -----------
+        actor.reset_force_multiplier()
+        residuals, uncertainties = [], []
+        with torch.no_grad():
+            for batch in _iter_batches(base_cal_idx, replay_cal_idx, shard=False):
+                # predict_with_force_uncertainty is @torch.enable_grad() internally.
+                _, forces, sigma = actor.predict_with_force_uncertainty(
+                    batch, chunk_size=jac_chunk
+                )
+                residuals.append(
+                    (forces - batch.forces.to(forces.device)).reshape(-1).cpu()
+                )
+                uncertainties.append(sigma.reshape(-1).cpu())
+
+        n_calibrated = int(sum(r.numel() for r in residuals))
+        if residuals:
+            actor.calibrate_force_multiplier(
+                torch.cat(residuals, dim=0),
+                torch.cat(uncertainties, dim=0),
+                method=cal_method,
+                distributed=False,
+            )
+
+    actor.train()
+
+    if local_rank == 0:
+        if branch == "energy":
+            reg = float(actor.ll_regularizer.item())
+            alpha = float(actor.ll_multiplier.item())
+        else:
+            reg = float(actor.ll_force_regularizer.item())
+            alpha = float(actor.ll_force_multiplier.item())
+        # Shards are not equal-sized, so scaling this rank's count would be
+        # wrong; the split sizes are exact by construction.
+        n_cov_total = len(base_cov_idx) + len(replay_cov_idx)
+        if logger is not None:
+            logger.log(
+                {
+                    "al_train/llpr/regularizer": reg,
+                    "al_train/llpr/multiplier": alpha,
+                    "al_train/llpr/n_covariance": n_cov_total,
+                    "al_train/llpr/n_calibration": n_calibrated,
+                    "al_train/llpr/replay_buffer_size": rb_size,
+                    "epoch": iteration * cfg.num_epochs_per_update,
+                }
+            )
+        print(
+            f"[Iteration {iteration}] LLPR ({branch}): regularizer={reg:.1e}, "
+            f"alpha={alpha:.6g}, n_cov={n_cov_total}, n_cal={n_calibrated}"
+        )
 
 
 def train_baseline(cfg: DictConfig):
@@ -68,10 +282,8 @@ def train_baseline(cfg: DictConfig):
     # Initialize logger (only on rank 0)
     if local_rank == 0:
         logger = instantiate(cfg.logger, experiment_folder=experiment_folder)
-        wandb.config.update(
-            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
-        )
-        wandb.watch(actor)
+        logger.log_config(OmegaConf.to_container(cfg, resolve=True))
+        logger.watch_model(actor)
     else:
         logger = None
     dist.barrier()
@@ -171,10 +383,8 @@ def train_GOLF(cfg: DictConfig):
     # Initialize logger (rank 0), envs and policy on all ranks
     if local_rank == 0:
         logger = instantiate(cfg.logger, experiment_folder=experiment_folder)
-        wandb.config.update(
-            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
-        )
-        wandb.watch(actor)
+        logger.log_config(OmegaConf.to_container(cfg, resolve=True))
+        logger.watch_model(actor)
     else:
         logger = None
 
@@ -233,6 +443,24 @@ def train_GOLF(cfg: DictConfig):
         if should_stop.item() == 1:
             break
 
+        # --- LLPR covariance / α recompute. Must run before *any* consumer of
+        # σ_E — the evaluation below already drives the surrogate oracle, which
+        # has no valid uncertainty until the Cholesky exists (on iteration 0 the
+        # buffers are still zero from the plain baseline). All ranks participate:
+        # the covariance is all-reduced. Guarded by cfg.llpr.enabled.
+        if cfg.get("llpr", None) is not None and cfg.llpr.get("enabled", False):
+            _llpr_recompute(
+                cfg=cfg,
+                actor=actor,
+                train_dataset=train_dataset,
+                local_rank=local_rank,
+                world_size=world_size,
+                logger=logger,
+                iteration=iteration,
+            )
+            if world_size > 1:
+                dist.barrier()
+
         if local_rank == 0:
             epochs_completed = iteration * cfg.num_epochs_per_update
             # Evaluate NNP at first iteration and at specified frequency
@@ -257,65 +485,27 @@ def train_GOLF(cfg: DictConfig):
         if world_size > 1:
             dist.barrier()
 
-        if isinstance(surrogate_oracle, CatBoostOracle):
-            retrain_catboost_step(
-                cfg=cfg,
-                surrogate_oracle=surrogate_oracle,
-                actor=actor,
-                train_dataset=train_dataset,
-                iteration=iteration,
-                logger=logger,
-                local_rank=local_rank,
-                world_size=world_size,
-            )
-
-        run_threshold_calibration(
-            cfg=cfg,
-            iteration=iteration,
-            policy=policy,
-            actor=actor,
-            surrogate_oracle=surrogate_oracle,
-            env=env,
-            logger=logger,
-            local_rank=local_rank,
-            world_size=world_size,
-        )
-
-        # --- Optionally wrap genuine oracle with diversity selection ---
-        # Diversity is active when catboost.diversity_pool_size (N) is set and
-        # is strictly greater than num_training_episodes_per_update (M).
-        diversity_pool_size = cfg.catboost.get("diversity_pool_size", None)
-        diversity_select_size = int(cfg.num_training_episodes_per_update)  # M
-        diversity_enabled = (
-            isinstance(surrogate_oracle, CatBoostOracle)
-            and diversity_pool_size is not None
-            and int(diversity_pool_size) > diversity_select_size
-        )
-
-        if diversity_enabled:
-            active_genuine_oracle = DiversitySelector(
-                genuine_oracle=train_genuine_oracle,
-                actor=actor,
-                pool_size=int(diversity_pool_size),
-                select_size=diversity_select_size,
-                replay_embeddings=getattr(
-                    surrogate_oracle,
-                    "seed_embeddings_train_rb",
-                    getattr(surrogate_oracle, "replay_embeddings", None),
-                ),
-                device=f"cuda:{local_rank}",
-                embed_batch_size=cfg.get("batch_size", 64),
-                rank=local_rank,
-                world_size=world_size,
-            )
+        # --- Adaptive threshold calibration (keeps DFT flag-rate ~constant as the
+        # model grows more confident; otherwise collection time blows up). ---
+        if cfg.get("calibration", None) is not None and cfg.calibration.get("enabled", False):
             if local_rank == 0:
-                print(
-                    f"[Iteration {iteration}] Diversity selection enabled: "
-                    f"topN={diversity_pool_size}, finalM={diversity_select_size} "
-                    f"(uncertainty->FPS, seed=train+rb)"
-                )
-        else:
-            active_genuine_oracle = train_genuine_oracle
+                print(f"[Iteration {iteration}] Calibrating uncertainty threshold...")
+            threshold = calibrate_threshold(
+                policy=policy, actor=actor, surrogate_oracle=surrogate_oracle, env=env,
+                num_episodes=cfg.calibration.num_episodes,
+                target_quantile=cfg.calibration.target_quantile,
+                signal=cfg.calibration.get("signal", "force"),
+                cos_threshold=cfg.calibration.get("cos_threshold", None),
+            )
+            apply_calibrated_threshold(surrogate_oracle, threshold, signal=cfg.calibration.get("signal", "force"))
+            if local_rank == 0 and logger is not None:
+                logger.log({"al_train/calibration/threshold": threshold,
+                            "epoch": iteration * cfg.num_epochs_per_update})
+                print(f"[Iteration {iteration}] Calibrated threshold: {threshold:.3e}")
+            if world_size > 1:
+                dist.barrier()
+
+        active_genuine_oracle = train_genuine_oracle
 
         # Collect experience on all ranks
         if local_rank == 0:
@@ -347,43 +537,6 @@ def train_GOLF(cfg: DictConfig):
         if world_size > 1:
             dist.all_reduce(total_converged_tensor, op=dist.ReduceOp.SUM)
 
-        # Gather average distance metric from all DiversitySelector ranks
-        if diversity_enabled:
-            local_dist = getattr(active_genuine_oracle, "last_avg_dist_to_replay", None)
-            local_dist_val = local_dist if local_dist is not None else 0.0
-            local_dist_valid = 1 if local_dist is not None else 0
-            dist_tensor = torch.tensor(
-                [local_dist_val, local_dist_valid],
-                device=f"cuda:{local_rank}",
-                dtype=torch.float64,
-            )
-            if world_size > 1:
-                dist.all_reduce(dist_tensor, op=dist.ReduceOp.SUM)
-            global_avg_dist = (
-                float(dist_tensor[0].item() / dist_tensor[1].item())
-                if dist_tensor[1].item() > 0
-                else None
-            )
-            counts_tensor = torch.tensor(
-                [
-                    int(getattr(active_genuine_oracle, "last_collected_count", 0)),
-                    int(getattr(active_genuine_oracle, "last_topn_count", 0)),
-                    int(getattr(active_genuine_oracle, "last_selected_count", 0)),
-                ],
-                device=f"cuda:{local_rank}",
-                dtype=torch.long,
-            )
-            if world_size > 1:
-                dist.all_reduce(counts_tensor, op=dist.ReduceOp.SUM)
-            global_collected_states = int(counts_tensor[0].item())
-            global_topn_selected = int(counts_tensor[1].item())
-            global_final_m_selected = int(counts_tensor[2].item())
-        else:
-            global_avg_dist = None
-            global_collected_states = None
-            global_topn_selected = None
-            global_final_m_selected = None
-
         # Rank 0 logs and updates dataset
         if local_rank == 0:
             log_payload = {
@@ -394,17 +547,6 @@ def train_GOLF(cfg: DictConfig):
                 ),
                 "train/new_conformations_total": int(total_count_tensor.item()),
             }
-            if diversity_enabled:
-                log_payload["train/diversity_pool_size"] = int(diversity_pool_size)
-                log_payload["train/diversity_select_size"] = diversity_select_size
-                if global_collected_states is not None:
-                    log_payload["train/diversity_collected_states"] = global_collected_states
-                if global_topn_selected is not None:
-                    log_payload["train/diversity_topN_by_uncertainty"] = global_topn_selected
-                if global_final_m_selected is not None:
-                    log_payload["train/diversity_fps_selected_M"] = global_final_m_selected
-                if global_avg_dist is not None:
-                    log_payload["train/diversity_avg_dist_to_replay"] = global_avg_dist
             logger.log(log_payload)
 
         # Rank 0 receives fetched conformations; others return empty per collect_new_conformations
@@ -451,11 +593,6 @@ def train_GOLF(cfg: DictConfig):
                     neural_oracle,
                     light_save=False,
                 )
-                if isinstance(surrogate_oracle, CatBoostOracle):
-                    cb_path = os.path.join(
-                        experiment_folder, f"catboost_model_{epochs_completed}.cbm"
-                    )
-                    surrogate_oracle.save_catboost(cb_path)
 
             # Save light checkpoint at specified frequency
             if epochs_completed % cfg.light_checkpoint_freq == 0:
@@ -504,448 +641,6 @@ AL_METRIC_PREFIX: dict[str, str] = {
     "train/": "al_train/",
     "eval/": "al_eval/",
 }
-
-
-def train_GOLF_integrated(cfg: DictConfig):
-    """Integrated pipeline: Phase 1 (baseline training) + Phase 2 (active learning).
-
-    Phase 1 trains from scratch on the full LMDB dataset while continuously
-    updating the neural oracle via EMA.  Phase 2 continues with active learning,
-    keeping the optimizer state and switching to the GOLFDataset with a fixed
-    total number of training samples.
-
-    If ``load_baseline`` / ``load_trainer`` checkpoints are provided in the
-    config the Phase 1 is skipped entirely.
-    """
-    experiment_folder = create_exp_folder(cfg)
-    # Initialize distributed environment
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(seconds=7200))
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = dist.get_world_size()
-    torch.cuda.set_device(local_rank)
-
-    # ------------------------------------------------------------------
-    # Shared eval data (used in both phases)
-    # ------------------------------------------------------------------
-    eval_dataset = instantiate(cfg.data.eval_dataset)
-    eval_sampler = instantiate(cfg.data.eval_distributed_sampler, dataset=eval_dataset)
-    eval_dataloader = instantiate(
-        cfg.data.eval_dataloader, dataset=eval_dataset, sampler=eval_sampler
-    )
-
-    # ------------------------------------------------------------------
-    # Initialize actor (NNP)
-    # ------------------------------------------------------------------
-    actor = instantiate(cfg.actor)
-    if cfg.get("load_baseline", None):
-        actor.load(cfg.load_baseline, remap=cfg.remap_baseline)
-    elif cfg.get("load_trainer", None):
-        actor.load(f"{cfg.load_trainer}_nnp", remap=cfg.remap_baseline)
-    actor.train()
-
-    total_params = sum(p.numel() for p in actor.parameters() if p.requires_grad)
-    if local_rank == 0:
-        print(f"Total trainable parameters: {total_params:,}")
-
-    # ------------------------------------------------------------------
-    # Logger (rank 0 only)
-    # ------------------------------------------------------------------
-    if local_rank == 0:
-        logger = instantiate(cfg.logger, experiment_folder=experiment_folder)
-        wandb.config.update(
-            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
-        )
-        wandb.watch(actor)
-    else:
-        logger = None
-
-    # ------------------------------------------------------------------
-    # Neural oracle (surrogate) – needed even in Phase 1 for EMA updates
-    # ------------------------------------------------------------------
-    surrogate_oracle = instantiate(cfg.surrogate_oracle, model=actor)
-
-    # ------------------------------------------------------------------
-    # Decide whether to run Phase 1
-    # ------------------------------------------------------------------
-    skip_phase1 = cfg.get("load_baseline", None) is not None or cfg.get("load_trainer", None) is not None
-    initial_training_epochs = cfg.get("initial_training_epochs", 0)
-    if initial_training_epochs == 0:
-        skip_phase1 = True
-
-    epochs_completed = 0  # global epoch counter across both phases
-
-    # ==================================================================
-    # PHASE 1 – Baseline training on the full dataset
-    # ==================================================================
-    if not skip_phase1:
-        if local_rank == 0:
-            print("=" * 60)
-            print("PHASE 1: Initial baseline training")
-            print("=" * 60)
-
-        # --- Phase 1 data pipeline (standard LMDB + DistributedSampler) ---
-        baseline_train_dataset = instantiate(cfg.data.baseline_train_dataset)
-        baseline_train_sampler = instantiate(
-            cfg.data.baseline_train_distributed_sampler, dataset=baseline_train_dataset
-        )
-        baseline_train_dataloader = instantiate(
-            cfg.data.baseline_train_dataloader,
-            dataset=baseline_train_dataset,
-            sampler=baseline_train_sampler,
-        )
-
-        # --- Phase 1 trainer ---
-        num_train_batches = len(baseline_train_dataloader)
-        trainer = instantiate(
-            cfg.trainer,
-            nnp=actor,
-            onecycle_steps_per_epoch=num_train_batches,
-            onecycle_epochs=cfg.max_epochs_num,
-        )
-
-        # Thresholds for early stopping in Phase 1
-        energy_mae_threshold = cfg.get("energy_mae_threshold", None)
-        force_mae_threshold = cfg.get("force_mae_threshold", None)
-
-        for epoch in range(1, initial_training_epochs + 1):
-            metrics = update_model(
-                trainer,
-                baseline_train_dataloader,
-                eval_dataloader,
-                logger,
-                epoch,
-                surrogate_oracle=surrogate_oracle,  # EMA update happens inside
-                num_epochs=1,
-                max_epochs=initial_training_epochs,
-                metric_prefix=BASELINE_METRIC_PREFIX,
-            )
-            dist.barrier()
-            epochs_completed = epoch
-
-            # Save checkpoints at specified frequency
-            if local_rank == 0:
-                neural_oracle_model = (
-                    surrogate_oracle.model
-                    if isinstance(surrogate_oracle, NeuralOracle)
-                    else None
-                )
-                if epoch % cfg.full_checkpoint_freq == 0:
-                    save_checkpoint(
-                        experiment_folder,
-                        epoch,
-                        trainer,
-                        dataset=None,
-                        neural_oracle=neural_oracle_model,
-                        light_save=False,
-                        phase_prefix="baseline_",
-                    )
-                if epoch % cfg.light_checkpoint_freq == 0:
-                    save_checkpoint(
-                        experiment_folder,
-                        epoch,
-                        trainer,
-                        dataset=None,
-                        neural_oracle=None,
-                        light_save=True,
-                        phase_prefix="baseline_",
-                    )
-
-                # Check early-stopping thresholds
-                if (
-                    energy_mae_threshold is not None
-                    and force_mae_threshold is not None
-                    and metrics.get("eval/energy_mae", float("inf")) <= energy_mae_threshold
-                    and metrics.get("eval/force_mae", float("inf")) <= force_mae_threshold
-                ):
-                    print(
-                        f"[Phase 1] Early stopping at epoch {epoch}: "
-                        f"energy_mae={metrics.get('eval/energy_mae'):.6f} <= {energy_mae_threshold}, "
-                        f"force_mae={metrics.get('eval/force_mae'):.6f} <= {force_mae_threshold}"
-                    )
-            dist.barrier()
-
-            # Broadcast early-stop decision from rank 0
-            should_stop = torch.zeros(1, dtype=torch.long, device=f"cuda:{local_rank}")
-            if local_rank == 0:
-                if (
-                    energy_mae_threshold is not None
-                    and force_mae_threshold is not None
-                    and metrics.get("eval/energy_mae", float("inf")) <= energy_mae_threshold
-                    and metrics.get("eval/force_mae", float("inf")) <= force_mae_threshold
-                ):
-                    should_stop.fill_(1)
-            dist.broadcast(should_stop, src=0)
-            if should_stop.item() == 1:
-                break
-
-        # Save Phase 1 final checkpoint
-        if local_rank == 0:
-            print(f"[Phase 1] Completed after {epochs_completed} epochs. Saving checkpoint...")
-            neural_oracle_model = (
-                surrogate_oracle.model
-                if isinstance(surrogate_oracle, NeuralOracle)
-                else None
-            )
-            save_checkpoint(
-                experiment_folder,
-                epochs_completed,
-                trainer,
-                dataset=None,
-                neural_oracle=neural_oracle_model,
-                light_save=False,
-                phase_prefix="baseline_",
-            )
-        dist.barrier()
-    else:
-        if local_rank == 0:
-            print("Phase 1 skipped (checkpoints provided or initial_training_epochs=0)")
-        # Build the trainer and load from checkpoint
-        # We still need a trainer for Phase 2, so create a temporary dataloader to
-        # determine num_train_batches.  We'll re-create it properly below.
-        trainer = None  # will be created in Phase 2 setup
-
-    # ==================================================================
-    # PHASE 2 – Active learning with fixed-total replay buffer
-    # ==================================================================
-    if local_rank == 0:
-        print("=" * 60)
-        print("PHASE 2: Active learning")
-        print("=" * 60)
-
-    # --- Phase 2 data pipeline (GOLFDataset with fixed_total_samples) ---
-    al_train_dataset = instantiate(cfg.data.train_dataset)
-    al_train_dataloader = instantiate(cfg.data.train_dataloader, dataset=al_train_dataset)
-
-    # If the trainer was not created in Phase 1 (skipped), create it now
-    if trainer is None:
-        num_train_batches = len(al_train_dataloader)
-        trainer = instantiate(
-            cfg.trainer,
-            nnp=actor,
-            onecycle_steps_per_epoch=num_train_batches,
-            onecycle_epochs=cfg.max_epochs_num,
-            resettable_steps_per_cycle=cfg.num_epochs_per_update * num_train_batches,
-        )
-        if cfg.get("load_trainer", None):
-            trainer.load(cfg.load_trainer)
-
-    # --- Active learning components ---
-    if cfg.genuine_oracle.get("train_genuine_oracle", None) and cfg.genuine_oracle.get(
-        "eval_genuine_oracle", None
-    ):
-        train_genuine_oracle = instantiate(cfg.genuine_oracle.train_genuine_oracle)
-        eval_genuine_oracle = instantiate(cfg.genuine_oracle.eval_genuine_oracle)
-    else:
-        train_genuine_oracle = instantiate(cfg.genuine_oracle)
-        eval_genuine_oracle = train_genuine_oracle
-
-    env = instantiate(cfg.wrapper.env, world_size=world_size, rank=local_rank)
-    eval_env = instantiate(cfg.wrapper.eval_env, world_size=1, rank=0)
-
-    policy = instantiate(cfg.policy.policy)
-    eval_policy = instantiate(cfg.policy.eval_policy)
-
-    # Number of active-learning iterations (max_epochs_num is AL-only)
-    num_iterations = cfg.max_epochs_num // cfg.num_epochs_per_update
-
-    for iteration in range(num_iterations):
-        if world_size > 1:
-            dist.barrier()
-
-        # AL epoch counter (independent of Phase 1)
-        al_epoch = iteration * cfg.num_epochs_per_update
-
-        if local_rank == 0:
-            if al_train_dataset.buffer_full:
-                print(
-                    f"Training stopped – reached maximum oracle calls after al_epoch {al_epoch}"
-                )
-                break
-
-            # Evaluate policy at first iteration and at specified frequency
-            if iteration % cfg.eval_freq == 0:
-                step_metrics = {
-                    "Total_training_steps": trainer.total_it,
-                    "al_epoch": al_epoch,
-                }
-                eval_results = evaluate_during_training(
-                    policy=eval_policy,
-                    actor=actor,
-                    env=eval_env,
-                    surrogate_oracle=surrogate_oracle,
-                    genuine_oracle=eval_genuine_oracle,
-                )
-                step_metrics.update(
-                    _remap_metric_keys(eval_results, AL_METRIC_PREFIX)
-                )
-                logger.log(step_metrics, eval=True)
-                logger.print_stats(step_metrics)
-
-        # Ensure all ranks wait for evaluation before proceeding to collection
-        if world_size > 1:
-            dist.barrier()
-
-        # --- Calibrate neural oracle threshold ---
-        if cfg.calibration.enabled and isinstance(surrogate_oracle, NeuralOracle):
-            if local_rank == 0:
-                print(f"[Phase 2 – Iteration {iteration}] Running neural oracle calibration...")
-
-            uncertainty_calculator = surrogate_oracle.uncertainty_calculator
-            threshold = calibrate_neural_oracle_threshold(
-                policy=policy,
-                actor=actor,
-                neural_oracle=surrogate_oracle,
-                env=env,
-                uncertainty_calculator=uncertainty_calculator,
-                num_episodes=cfg.calibration.num_episodes,
-                target_quantile=cfg.calibration.target_quantile,
-                cos_threshold=cfg.calibration.cos_threshold,
-            )
-            surrogate_oracle.uncertainty_thresh = threshold
-
-            if local_rank == 0:
-                print(f"[Phase 2 – Iteration {iteration}] Calibrated uncertainty_thresh: {threshold:.6f}")
-                if logger is not None:
-                    logger.log(
-                        {
-                            "al_train/calibration/uncertainty_thresh": threshold,
-                            "al_epoch": al_epoch,
-                        },
-                    )
-            if world_size > 1:
-                dist.barrier()
-
-        # --- Collect new conformations ---
-        if local_rank == 0:
-            print(f"[Phase 2 – Iteration {iteration}] Collecting new conformations...")
-        local_new_conformations, local_converged_or_TL, local_avg_dft_steps = (
-            collect_new_conformations(
-                env=env,
-                policy=policy,
-                actor=actor,
-                surrogate_oracle=surrogate_oracle,
-                genuine_oracle=train_genuine_oracle,
-                logger=logger,
-            )
-        )
-
-        # Gather counts
-        local_count_tensor = torch.tensor(
-            [len(local_new_conformations)], device=f"cuda:{local_rank}", dtype=torch.long
-        )
-        total_count_tensor = local_count_tensor.clone()
-        if world_size > 1:
-            dist.all_reduce(total_count_tensor, op=dist.ReduceOp.SUM)
-
-        local_converged_tensor = torch.tensor(
-            [local_converged_or_TL], device=f"cuda:{local_rank}", dtype=torch.long
-        )
-        total_converged_tensor = local_converged_tensor.clone()
-        if world_size > 1:
-            dist.all_reduce(total_converged_tensor, op=dist.ReduceOp.SUM)
-
-        if local_rank == 0:
-            al_collection_metrics = {
-                "Total training steps": trainer.total_it,
-                "al_epoch": al_epoch,
-                "al_train/optimizations converged or TL reached": int(total_converged_tensor.item()),
-                "al_train/new_conformations_total": int(total_count_tensor.item()),
-            }
-            if local_avg_dft_steps is not None:
-                al_collection_metrics["al_train/avg_steps_to_dft_selection"] = local_avg_dft_steps
-            logger.log(
-                al_collection_metrics,
-                metric_prefix=AL_METRIC_PREFIX,
-            )
-
-        # --- Update dataset ---
-        if local_rank == 0:
-            new_indices = al_train_dataset.add_samples(local_new_conformations)
-        else:
-            new_indices = []
-
-        al_train_dataset.synchronize_new_samples(new_indices)
-        if world_size > 1:
-            dist.barrier()
-
-        # --- Train the model ---
-        update_model(
-            trainer,
-            al_train_dataloader,
-            eval_dataloader,
-            logger,
-            iteration + 1,
-            surrogate_oracle=surrogate_oracle,
-            num_epochs=cfg.num_epochs_per_update,
-            max_epochs=cfg.max_epochs_num,
-            reset_optimizer=cfg.trainer.get("reset_optimizer_per_cycle", False),
-            metric_prefix=AL_METRIC_PREFIX,
-        )
-
-        if local_rank == 0:
-            al_epoch_after = (iteration + 1) * cfg.num_epochs_per_update
-            neural_oracle_model = (
-                surrogate_oracle.model
-                if isinstance(surrogate_oracle, NeuralOracle)
-                else None
-            )
-            if al_epoch_after % cfg.full_checkpoint_freq == 0:
-                save_checkpoint(
-                    experiment_folder,
-                    al_epoch_after,
-                    trainer,
-                    al_train_dataset,
-                    neural_oracle_model,
-                    light_save=False,
-                    phase_prefix="al_",
-                )
-            if al_epoch_after % cfg.light_checkpoint_freq == 0:
-                save_checkpoint(
-                    experiment_folder,
-                    al_epoch_after,
-                    trainer,
-                    dataset=None,
-                    neural_oracle=None,
-                    light_save=True,
-                    phase_prefix="al_",
-                )
-
-    # ------------------------------------------------------------------
-    # Final evaluation and checkpoint
-    # ------------------------------------------------------------------
-    final_al_epoch = num_iterations * cfg.num_epochs_per_update
-    if local_rank == 0:
-        step_metrics = {
-            "Total_training_steps": trainer.total_it,
-            "al_epoch": final_al_epoch,
-        }
-        eval_results = evaluate_during_training(
-            policy=eval_policy,
-            actor=actor,
-            env=eval_env,
-            surrogate_oracle=surrogate_oracle,
-            genuine_oracle=eval_genuine_oracle,
-        )
-        step_metrics.update(
-            _remap_metric_keys(eval_results, AL_METRIC_PREFIX)
-        )
-        logger.log(step_metrics, eval=True)
-        logger.print_stats(step_metrics)
-
-        neural_oracle_model = (
-            surrogate_oracle.model
-            if isinstance(surrogate_oracle, NeuralOracle)
-            else None
-        )
-        save_checkpoint(
-            experiment_folder,
-            final_al_epoch,
-            trainer,
-            al_train_dataset,
-            neural_oracle_model,
-            light_save=False,
-            phase_prefix="al_",
-        )
 
 
 def evaluate(config: DictConfig) -> None:
@@ -1317,12 +1012,12 @@ def evaluate(config: DictConfig) -> None:
     )
 
     # Log evaluation results to wandb
-    wandb.init(project=config.project_name, save_code=True, name=config.exp_name)
+    # wandb.init(project=config.project_name, save_code=True, name=config.exp_name)
 
     # Log config
-    wandb.config.update(
-        OmegaConf.to_container(config, resolve=True), allow_val_change=True
-    )
+    # wandb.config.update(
+    #     OmegaConf.to_container(config, resolve=True), allow_val_change=True
+    # )
 
     # Prepare metrics for wandb logging
     metrics = read_metrics(config.evaluation_metrics_path)
@@ -1342,16 +1037,15 @@ def evaluate(config: DictConfig) -> None:
             avg_pct_optimized += metric["pct_of_minimized_energy"]
         if metric["delta_to_optimal_energy"]:
             avg_delta_to_optimal += metric["delta_to_optimal_energy"]
-    # success_pct = (success_count / len(metrics)) * 100
-    # divergence_pct = (divergence_count / len(metrics)) * 100
-    # avg_pct_optimized = avg_pct_optimized / len(metrics) * 100
-    # avg_delta_to_optimal = avg_delta_to_optimal / len(metrics)
-
-    converged_count = len(metrics) - divergence_count
-    success_pct = (success_count / converged_count) * 100
-    divergence_pct = (divergence_count / len(metrics)) * 100
-    avg_pct_optimized = avg_pct_optimized / converged_count * 100
-    avg_delta_to_optimal = avg_delta_to_optimal / converged_count
+    # A diverged ("exploded") optimization is a failed optimization, so it must
+    # stay in the denominator: average every metric over ALL conformations, not
+    # just the converged ones. Diverged confs contribute 0 to the pct/delta sums
+    # (their per-conf value is None and is skipped above), i.e. count as 0%.
+    total_count = len(metrics)
+    success_pct = (success_count / total_count) * 100
+    divergence_pct = (divergence_count / total_count) * 100
+    avg_pct_optimized = avg_pct_optimized / total_count * 100
+    avg_delta_to_optimal = avg_delta_to_optimal / total_count
 
     # Collect done_step values for distribution visualization
     done_steps = [metric["done_step"] for metric in metrics]
@@ -1390,44 +1084,44 @@ def evaluate(config: DictConfig) -> None:
                 summary_metrics[f"{metric_name}_std_step_{step}"] = std_val
 
         # Log step metrics explicitly as wandb line plots
-        for metric_name, data in step_plot_data.items():
-            data_sorted = sorted(data, key=lambda x: x[0])
-            steps, means, stds = zip(*data_sorted)
-            table_data = []
-            for step, mean, std in zip(steps, means, stds):
-                table_data.append([step, mean, "mean"])
-                table_data.append([step, mean + std, "mean+std"])
-                table_data.append([step, mean - std, "mean-std"])
-            table = wandb.Table(data=table_data, columns=["step", "value", "series"])
-            wandb.log(
-                {
-                    f"{metric_name}": wandb.plot.line(
-                        table,
-                        x="step",
-                        y="value",
-                        stroke="series",
-                        title=f"{metric_name} with std deviation",
-                    )
-                }
-            )
+        # for metric_name, data in step_plot_data.items():
+        #     data_sorted = sorted(data, key=lambda x: x[0])
+        #     steps, means, stds = zip(*data_sorted)
+        #     table_data = []
+        #     for step, mean, std in zip(steps, means, stds):
+        #         table_data.append([step, mean, "mean"])
+        #         table_data.append([step, mean + std, "mean+std"])
+        #         table_data.append([step, mean - std, "mean-std"])
+        #     table = wandb.Table(data=table_data, columns=["step", "value", "series"])
+        #     wandb.log(
+        #         {
+        #             f"{metric_name}": wandb.plot.line(
+        #                 table,
+        #                 x="step",
+        #                 y="value",
+        #                 stroke="series",
+        #                 title=f"{metric_name} with std deviation",
+        #             )
+        #         }
+        #     )
 
     print(json.dumps(summary_metrics, indent=2))
     # Log summary metrics as a table
     summary_metrics_data = []
-    for metric_name, value in summary_metrics.items():
-        summary_metrics_data.append([metric_name, value])
-    summary_table = wandb.Table(data=summary_metrics_data, columns=["Metric", "Value"])
-    wandb.log({"summary_metrics": summary_table})
+    # for metric_name, value in summary_metrics.items():
+    #     summary_metrics_data.append([metric_name, value])
+    # summary_table = wandb.Table(data=summary_metrics_data, columns=["Metric", "Value"])
+    # wandb.log({"summary_metrics": summary_table})
 
     # Log done_step distribution
-    if done_steps:
-        wandb.log(
-            {
-                "done_step_distribution": wandb.Histogram(
-                    sequence=np.array(done_steps),
-                    num_bins=20,
-                ),
-            }
-        )
+    # if done_steps:
+    #     wandb.log(
+    #         {
+    #             "done_step_distribution": wandb.Histogram(
+    #                 sequence=np.array(done_steps),
+    #                 num_bins=20,
+    #             ),
+    #         }
+    #     )
 
-    wandb.finish()
+    # wandb.finish()

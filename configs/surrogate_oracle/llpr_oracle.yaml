@@ -1,0 +1,7 @@
+_target_: GOLF.uncertainty.surrogate_oracles.LLPROracle
+
+energy_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 1e-3
+
+verbose: false

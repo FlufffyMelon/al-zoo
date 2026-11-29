@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from copy import deepcopy
 
@@ -10,10 +11,6 @@ from torch_geometric.data import Batch
 from torch_scatter import scatter
 
 from GOLF.env.xyz2mol import set_coordinates
-from GOLF.uncertainty.catboost.features import (
-    FEATURE_NAMES,
-    compute_disagreement_features,
-)
 from GOLF.uncertainty.thresholding import ThresholdStrategy
 from GOLF.uncertainty.uncertainty_metrics import (
     compute_force_cosine_similarity,
@@ -253,83 +250,6 @@ class SingleFeatureOracle(NeuralOracle):
             n_atoms=n_atoms,
         )
         return scores.detach().cpu().numpy()
-
-
-class CatBoostOracle(NeuralOracle):
-    def __init__(
-        self,
-        model,
-        noise_interpolation_factor,
-        tau,
-        threshold_strategy: ThresholdStrategy,
-        catboost_model_path=None,
-        catboost_params=None,
-        baseline_checkpoints=None,
-        checkpoint=None,
-        remap=True,
-        delta_energy_thresh=None,
-        mean_force_cos_thresh=None,
-        verbose: bool = False,
-    ):
-        super().__init__(
-            model=model,
-            noise_interpolation_factor=noise_interpolation_factor,
-            tau=tau,
-            threshold_strategy=threshold_strategy,
-            baseline_checkpoints=baseline_checkpoints,
-            checkpoint=checkpoint,
-            remap=remap,
-            delta_energy_thresh=delta_energy_thresh,
-            mean_force_cos_thresh=mean_force_cos_thresh,
-            verbose=verbose,
-        )
-        self.catboost_params = catboost_params or {}
-        self.catboost_model = None
-        if catboost_model_path is not None:
-            self.load_catboost(catboost_model_path)
-
-    def score_batch(
-        self,
-        online_forces: torch.Tensor,
-        oracle_forces: torch.Tensor,
-        batch_indices: torch.Tensor,
-        online_energy: torch.Tensor,
-        oracle_energy: torch.Tensor,
-        n_atoms: torch.Tensor,
-    ) -> np.ndarray:
-        if self.catboost_model is None:
-            # Fallback for the very first calibration before CB is trained:
-            # use a robust single feature compatible with notebook analysis.
-            features = compute_disagreement_features(
-                online_forces=online_forces,
-                oracle_forces=oracle_forces,
-                batch_indices=batch_indices,
-                online_energy=online_energy,
-                oracle_energy=oracle_energy,
-                n_atoms=n_atoms,
-            )
-            return features[:, FEATURE_NAMES.index("force_mag_diff_mean")]
-
-        features = compute_disagreement_features(
-            online_forces=online_forces,
-            oracle_forces=oracle_forces,
-            batch_indices=batch_indices,
-            online_energy=online_energy,
-            oracle_energy=oracle_energy,
-            n_atoms=n_atoms,
-        )
-        x = np.log1p(np.clip(features, 0.0, None))
-        return np.expm1(self.catboost_model.predict(x))
-
-    def load_catboost(self, path):
-        from catboost import CatBoostRegressor
-
-        self.catboost_model = CatBoostRegressor()
-        self.catboost_model.load_model(path)
-
-    def save_catboost(self, path):
-        if self.catboost_model is not None:
-            self.catboost_model.save_model(path)
 
 
 class RdkitOracle(BasicOracle):
@@ -576,8 +496,18 @@ class MVEOracle(BasicOracle):
 
         energy_criterion = None
         if self.energy_threshold_strategy is not None:
+            # SUM, not max: the predicted energy is a sum of per-atom
+            # contributions, so treating those as independent makes the
+            # molecular variance additive. This is the reduction the energy head
+            # was actually trained under (NLLLossMVE(target="energy")) and the
+            # one `energy_variance_sum` in scripts/utils/compute_uncertainty.py
+            # uses. A max would score a single atom's variance against a
+            # molecular energy residual -- a different quantity from the one the
+            # head was fitted to. The force branch below keeps max: force
+            # uncertainty is per-atom and "the worst atom" is a sensible
+            # molecular criterion, and every earlier MVE run used it.
             rho_energies = scatter(
-                previous_energy_variance, batch_idx, dim=0, reduce="max"
+                previous_energy_variance, batch_idx, dim=0, reduce="sum"
             ).numpy()
             energy_criterion = self.energy_threshold_strategy.should_flag_batch(
                 rho_energies, steps
@@ -601,24 +531,341 @@ class MVEOracle(BasicOracle):
         return force_criterion
 
 
-class RandomOracle(BasicOracle):
-    """Oracle that selects conformations via reservoir sampling.
+class DeepEvidentialOracle(BasicOracle):
+    """Surrogate oracle for Deep Evidential Regression models.
 
-    Because the trajectory length is unknown in advance, we use the classic
-    single-slot reservoir sampling rule: at step *t* (0-indexed), the current
-    conformation is flagged for DFT with probability 1/(t+1).
-
-    This guarantees that, over an arbitrarily long trajectory of length T,
-    every step is selected with equal probability 1/T in expectation — i.e.
-    conformations are uniformly distributed across time.
+    The wrapped actor (``ActorDeepEvidential``) exposes per-atom
+    ``epistemic_uncertainty`` and ``aleatoric_uncertainty`` derived from the
+    evidential parameters (nu, alpha, beta). This oracle reduces them to a
+    per-molecule score (max over atoms) and flags a conformation for DFT
+    recomputation when the score exceeds the configured threshold. Epistemic
+    uncertainty (reducible / model uncertainty) is the natural signal for
+    active-learning selection; aleatoric thresholding is optional.
     """
 
-    def __init__(self, model=None, verbose: bool = False):
-        super().__init__(model=None)
+    def __init__(
+        self,
+        model,
+        epistemic_threshold_strategy: ThresholdStrategy = None,
+        aleatoric_threshold_strategy: ThresholdStrategy = None,
+        verbose: bool = True,
+    ):
+        super().__init__(model)
+        assert (
+            epistemic_threshold_strategy is not None
+            or aleatoric_threshold_strategy is not None
+        ), "At least one threshold strategy must be provided"
+        self.epistemic_threshold_strategy = epistemic_threshold_strategy
+        self.aleatoric_threshold_strategy = aleatoric_threshold_strategy
         self.verbose = verbose
+
+    def calculate_uncertainties(self, molecules, indices=None):
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list(molecules)
+        output = self.model(batch)
+        assert (
+            output.get("epistemic_uncertainty", None) is not None
+            and output.get("aleatoric_uncertainty", None) is not None
+        ), "Deep Evidential architecture of the model must be used with this type of oracle"
+        return (
+            output["epistemic_uncertainty"].detach().cpu(),
+            output["aleatoric_uncertainty"].detach().cpu(),
+        )
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_epistemic, previous_aleatoric = self.calculate_uncertainties(
+            previous_molecules
+        )
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        n_atoms = torch.tensor([mol.num_nodes for mol in molecules], dtype=torch.long)
+        batch_idx = torch.repeat_interleave(torch.arange(len(molecules)), n_atoms)
+
+        epistemic_criterion = None
+        if self.epistemic_threshold_strategy is not None:
+            rho_epistemic = scatter(
+                previous_epistemic, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            epistemic_criterion = self.epistemic_threshold_strategy.should_flag_batch(
+                rho_epistemic, steps
+            )
+            info["epistemic_dispersion"] = rho_epistemic
+
+        aleatoric_criterion = None
+        if self.aleatoric_threshold_strategy is not None:
+            rho_aleatoric = scatter(
+                previous_aleatoric, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            aleatoric_criterion = self.aleatoric_threshold_strategy.should_flag_batch(
+                rho_aleatoric, steps
+            )
+            info["aleatoric_dispersion"] = rho_aleatoric
+
+        if epistemic_criterion is not None and aleatoric_criterion is not None:
+            return epistemic_criterion | aleatoric_criterion
+        if epistemic_criterion is not None:
+            return epistemic_criterion
+        return aleatoric_criterion
+
+
+class LLPROracle(BasicOracle):
+    """Surrogate oracle for LLPR (Last Layer Prediction Rigidity) models.
+
+    Uses the per-molecule energy uncertainty σ_E produced by
+    ``DimeNetPlusPlusLLPR`` / ``ActorLLPR`` as the AL acquisition signal.
+
+    The signal is the raw σ_E value (already calibrated by α).  It is
+    compared against ``energy_threshold_strategy`` and the per-molecule
+    value is written to ``info["energy_dispersion"]``, which matches the
+    key expected by ``calibration.calibrate_threshold(signal="energy")``.
+    """
+
+    def __init__(
+        self,
+        model,
+        energy_threshold_strategy: "ThresholdStrategy" = None,
+        verbose: bool = False,
+    ):
+        super().__init__(model)
+        assert energy_threshold_strategy is not None, (
+            "LLPROracle requires an energy_threshold_strategy"
+        )
+        self.energy_threshold_strategy = energy_threshold_strategy
+        self.verbose = verbose
+
+    def calculate_uncertainty(self, molecules, indices=None):
+        """Return per-molecule energy uncertainty from the LLPR actor.
+
+        Returns
+        -------
+        torch.Tensor
+            Shape ``(n_mols,)``.
+        """
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list([molecules[i] for i in indices])
+        output = self.model(batch)
+        assert output.get("energy_uncertainty", None) is not None, (
+            "LLPR architecture (ActorLLPR + DimeNetPlusPlusLLPR) must be used "
+            "with LLPROracle. energy_uncertainty was None — did you run the "
+            "covariance recompute hook before this?"
+        )
+        return output["energy_uncertainty"].detach().cpu()
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        energy_uncertainty = self.calculate_uncertainty(previous_molecules)
+
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+
+        rho = energy_uncertainty.numpy()
+        energy_criterion = self.energy_threshold_strategy.should_flag_batch(rho, steps)
+        info["energy_dispersion"] = rho
+
+        if self.verbose:
+            print(f"[LLPROracle] σ_E: {rho}")
+            print(f"[LLPROracle] flag: {energy_criterion}")
+            print("-" * 40)
+
+        return energy_criterion
+
+    def load(self, filename, device=None):
+        # LLPR buffers live inside the actor's NNP state_dict (saved by
+        # light_save).  The actor is loaded by the pipeline; nothing extra here.
+        return None
+
+    def save(self, filename):
+        # Buffers are persisted as part of the NNP checkpoint; no separate file.
+        return None
+
+
+class LLPRForceOracle(BasicOracle):
+    """Surrogate oracle for the LLPR force-uncertainty branch.
+
+    Uses the per-atom force uncertainty σ_F produced by ``DimeNetPlusPlusLLPR``
+    / ``ActorLLPR`` as the AL acquisition signal.  Per-atom values are reduced
+    to per-molecule with scatter-max (matching MVEOracle and EnsembleHeadsOracle)
+    and the result is written to ``info["force_magnitude_dispersion"]``, which
+    is the key expected by ``calibration.calibrate_threshold(signal="force")``.
+    """
+
+    def __init__(
+        self,
+        model,
+        force_threshold_strategy=None,
+        jacobian_chunk_size: int = 0,
+        verbose: bool = False,
+    ):
+        super().__init__(model)
+        assert force_threshold_strategy is not None, (
+            "LLPRForceOracle requires a force_threshold_strategy"
+        )
+        self.force_threshold_strategy = force_threshold_strategy
+        self.jacobian_chunk_size = jacobian_chunk_size
+        self.verbose = verbose
+
+    def calculate_uncertainty(self, molecules, indices=None):
+        """Return per-molecule force uncertainty (max over atoms) from the LLPR actor.
+
+        Returns
+        -------
+        torch.Tensor
+            Shape ``(n_mols,)``, CPU.
+        """
+        if indices is None:
+            indices = np.arange(len(molecules))
+        batch = Batch.from_data_list([molecules[i] for i in indices])
+        assert self.model._nnp_module().ll_force_cholesky.abs().sum() > 0, (
+            "LLPRForceOracle: ll_force_cholesky is all-zero — "
+            "_llpr_recompute with branch='forces' must run before this oracle is used."
+        )
+        # Per-atom isotropic σ_F, shape (n_atoms,). The actor moves the batch to
+        # its own device, so the batch index has to be read back on cpu too.
+        sigma_atoms = self.model.force_uncertainty(
+            batch, chunk_size=self.jacobian_chunk_size
+        ).cpu()
+        # Reduce to per-molecule via max over atoms (matches the other force oracles).
+        return scatter(sigma_atoms, batch.batch.cpu(), dim=0, reduce="max")
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        rho = self.calculate_uncertainty(previous_molecules).numpy()
+
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+
+        force_criterion = self.force_threshold_strategy.should_flag_batch(rho, steps)
+        info["force_magnitude_dispersion"] = rho
+
+        if self.verbose:
+            print(f"[LLPRForceOracle] σ_F (max/mol): {rho}")
+            print(f"[LLPRForceOracle] flag: {force_criterion}")
+            print("-" * 40)
+
+        return force_criterion
+
+    def load(self, filename, device=None):
+        # LLPR buffers live inside the actor's NNP state_dict (saved by
+        # light_save).  The actor is loaded by the pipeline; nothing extra here.
+        return None
+
+    def save(self, filename):
+        # Buffers are persisted as part of the NNP checkpoint; no separate file.
+        return None
+
+
+class EnsembleHeadsOracle(MVEOracle):
+    """Surrogate oracle for DimeNetPlusPlusEnsembleHeads / ActorEnsembleHeads.
+
+    The actor emits ``forces_variance`` (per-atom isotropic variance, shape
+    [num_atoms]) and ``energy_variance`` (per-MOLECULE variance, shape
+    [num_mols]) — same key names as MVE but note that energy_variance here is
+    already reduced to molecule level (not per-atom), so it is used directly
+    without a scatter-max step.
+
+    force_threshold_strategy: acquisition signal is max per-molecule force
+    variance (scatter-max over atoms, inherited from MVEOracle).
+    energy_threshold_strategy: acquisition signal is per-molecule energy
+    variance (no scatter needed — already per-molecule).
+    """
+
+    def should_calculate_dft(
+        self, selected_actions, previous_molecules, molecules, **kwargs
+    ):
+        previous_energy_variance, previous_forces_variance = self.calculate_energy_forces(
+            previous_molecules
+        )
+        info = kwargs.get("info", {})
+        steps = np.array(
+            info.get("env_steps", [0] * len(previous_molecules)), dtype=int
+        )
+        n_atoms = torch.tensor([mol.num_nodes for mol in molecules], dtype=torch.long)
+        batch_idx = torch.repeat_interleave(torch.arange(len(molecules)), n_atoms)
+
+        energy_criterion = None
+        if self.energy_threshold_strategy is not None:
+            # energy_variance is already per-molecule — no scatter needed
+            rho_energies = previous_energy_variance.numpy()
+            energy_criterion = self.energy_threshold_strategy.should_flag_batch(
+                rho_energies, steps
+            )
+            info["energy_dispersion"] = rho_energies
+
+        force_criterion = None
+        if self.force_threshold_strategy is not None:
+            rho_forces = scatter(
+                previous_forces_variance, batch_idx, dim=0, reduce="max"
+            ).numpy()
+            force_criterion = self.force_threshold_strategy.should_flag_batch(
+                rho_forces, steps
+            )
+            info["force_magnitude_dispersion"] = rho_forces
+
+        if energy_criterion is not None and force_criterion is not None:
+            return energy_criterion | force_criterion
+        if energy_criterion is not None:
+            return energy_criterion
+        return force_criterion
+
+
+class RandomOracle(BasicOracle):
+    """Oracle that selects conformations at random, ignoring the model.
+
+    ``step_dist`` picks the rule:
+
+    * ``"reservoir"`` (legacy): flag step *t* with probability 1/(t+1). Because a
+      flag terminates the trajectory this is NOT reservoir sampling -- the
+      selection step follows P(t) = 1/(t(t+1)), i.e. half the trajectories are
+      flagged on step 1, which the train wrapper discards without DFT.
+    * ``"power"``: when a trajectory starts, draw its target step
+      s ~ P(s) ∝ (s-1)^-alpha on [min_step, max_step] and flag the conformation
+      once the optimization reaches s. If the optimization converges earlier,
+      nothing is selected from that trajectory. alpha=1 (log-uniform in s-1) fits
+      the pooled selection-step histogram of the uncertainty-driven prod5k runs
+      (TV 0.10: quantiles 3/7/18/33 vs 2/7/20/35); alpha=0 is uniform.
+    """
+
+    def __init__(
+        self,
+        model=None,
+        step_dist: str = "reservoir",
+        alpha: float = 1.0,
+        min_step: int = 2,
+        max_step: int = 50,
+        seed: int | None = None,
+        verbose: bool = False,
+    ):
+        super().__init__(model=None)
+        assert step_dist in ("reservoir", "power"), f"Unknown step_dist {step_dist!r}"
+        assert 1 < min_step <= max_step, "min_step must be > 1: step-1 flags are discarded"
+        self.step_dist = step_dist
+        self.verbose = verbose
+        # Offset by rank so DDP ranks do not draw identical target sequences.
+        if seed is not None:
+            seed += int(os.environ.get("RANK", 0))
+        self.rng = np.random.default_rng(seed)
+        self.support = np.arange(min_step, max_step + 1)
+        weights = (self.support - 1.0) ** -alpha
+        self.step_probs = weights / weights.sum()
+        self.target_steps = np.zeros(0, dtype=int)
 
     def calculate_energy_forces(self, molecules, indices=None):
         return None, None
+
+    def _draw_targets(self, n):
+        return self.rng.choice(self.support, size=n, p=self.step_probs)
 
     def should_calculate_dft(
         self, selected_actions, previous_molecules, molecules, **kwargs
@@ -627,13 +874,20 @@ class RandomOracle(BasicOracle):
         steps = np.asarray(
             info.get("env_steps", [0] * len(previous_molecules)), dtype=int
         )
-        # Reservoir sampling: accept step t with probability 1/(t+1)
-        probs = 1.0 / (steps + 1)
-        flags = np.random.uniform(size=len(probs)) < probs
+        if self.step_dist == "reservoir":
+            probs = 1.0 / (steps + 1)
+            flags = self.rng.uniform(size=len(probs)) < probs
+        else:
+            # A different slot count means a different env (eval vs train);
+            # every env is reset before use, so a full redraw loses nothing.
+            if len(self.target_steps) != len(steps):
+                self.target_steps = self._draw_targets(len(steps))
+            new_traj = steps == 1
+            self.target_steps[new_traj] = self._draw_targets(int(new_traj.sum()))
+            flags = steps == self.target_steps
         if self.verbose:
-            print(f"reservoir steps: {steps}")
-            print(f"reservoir probs: {probs}")
-            print(f"reservoir flags: {flags}")
+            print(f"random oracle steps: {steps}")
+            print(f"random oracle flags: {flags}")
         return flags
 
     def load(self, filename, device=None):

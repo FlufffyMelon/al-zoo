@@ -2,8 +2,8 @@
 
 set -e
 
-cd /home/jovyan/semenchuk/GOLF-pyg/scripts/training
-
+cd "$(dirname "$(realpath "$0")")"
+REPO="$(cd ../.. && pwd)"
 # Find and source conda
 if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
     source "$HOME/miniconda3/etc/profile.d/conda.sh"
@@ -24,7 +24,6 @@ fi
 
 # Activate environment
 conda activate golf_env &> log_conda.txt
-conda install -y -n golf_env catboost &> log_conda_install.txt
 
 # Run training
-./run.sh 0,1 train_GOLF_catboost_diversity.yaml &> log_golf.txt
+./run.sh 0,1 train_GOLF_ensemble.yaml &> log_golf.txt

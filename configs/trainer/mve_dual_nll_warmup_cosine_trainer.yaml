@@ -1,0 +1,56 @@
+# AL trainer for the dual-head MVE model: the losses of mve_dual_nll_trainer.yaml
+# with the resettable warmup/cosine scheduler the active-learning loop needs.
+#
+# Why not mve_dual_nll_trainer.yaml directly: it carries ReduceLROnPlateau, which
+# cannot be reset at the start of each collection cycle. Same split as the MVE and
+# ensemble-of-heads AL configs, which use their *_warmup_cosine variants for
+# exactly this reason -- only the scheduler differs, the losses are identical.
+#
+# beta_nll 1.0 on both branches and 0.1/1.0 coefficients are carried over from the
+# baseline this run starts from; changing either here would make the AL run
+# optimise a different objective than the checkpoint was trained under.
+#
+# base_lr 5e-5 is set by the AL config's `trainer:` override block, matching the
+# other prod5k runs.
+
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+# Per-step warmup -> cosine decay, reset at the start of every collection cycle.
+# steps_per_cycle is supplied by the trainer (num_epochs_per_update * num_batches);
+# do not set it here.
+lr_scheduler:
+  _target_: GOLF.utils.schedulers.WarmupCosineSchedulerWithRestart
+  _partial_: true
+  base_lr: 1e-5
+  min_lr: 1.0e-7
+  warmup_lr: 1.0e-8
+  warmup_fraction: 0.1
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+    target: energy
+    beta_nll: 1.0
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+    target: forces
+    beta_nll: 1.0
+  reduction: "mean"
+
+energy_loss_coef: 0.1
+force_loss_coef: 1.0
+batch_size: ${batch_size}
+clip_value: 1.0

@@ -1,0 +1,53 @@
+# Baseline trainer for the energy-variance MVE model.
+#
+# Coefficients follow default_trainer.yaml (energy 0.01, force 1.0), because the
+# 0.01 belongs to the NLL branch, not to the energy branch. An NLL carries a
+# residual²/(2σ²) term that σ²→0 inflates by ~1/σ²; the coefficient only brings
+# it back into range, and the NLL branch still dominates the total loss. A plain
+# L2 at 0.01 gets no such amplification — the first run of this config put
+# L2MoleculewiseLoss on forces at 0.01 and the force branch came out 7 orders of
+# magnitude below the energy branch (train/loss == train/energy_loss to 5 dp),
+# i.e. forces were effectively untrained: force_mae 0.0128 vs 0.00036 for every
+# other nabla-large baseline.
+#
+# lr follows default_trainer.yaml too (5e-4, not mve_trainer.yaml's 0.5e-4): the
+# force branch is now the plain-L2-at-1.0 regime that 5e-4 was tuned for.
+
+_target_: GOLF.train.GOLFTrainer
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 5e-4
+  weight_decay: 0.00
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  factor: 0.8
+  patience: 10
+  min_lr: 1.0e-7
+
+energy_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.NLLLossMVE
+    target: energy
+    # 0.5 won the 30-epoch sweep (run_MLSpace_beta_nll_sweep.sh) on BOTH axes:
+    # force_mae 0.00159 / energy_mae 0.00262, vs 0.00745 / 0.01335 at beta 0.0
+    # and 0.00298 / 0.07520 at beta 1.0. Explicit so it stays sweepable.
+    beta_nll: 0.5
+  reduction: "mean"
+
+force_loss:
+  _target_: GOLF.models.losses.DDPLoss
+  loss:
+    _target_: GOLF.models.losses.L2MoleculewiseLoss
+  reduction: "mean"
+
+energy_loss_coef: 0.01
+force_loss_coef: 1.0
+batch_size: ${batch_size}
+clip_value: 1.0

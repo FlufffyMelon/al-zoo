@@ -1,0 +1,95 @@
+# Production dual-head MVE run, acquisition on the ENERGY variance head.
+#
+# Paired with train_GOLF_mve_dual_force_prod5k.yaml: the two differ ONLY in the
+# surrogate_oracle and calibration groups, so any difference in the AL curve is
+# attributable to the acquisition signal and not to the potential. That is the
+# whole point of the dual-head model -- the force-MVE and energy-MVE baselines
+# are separately trained networks, so comparing them confounds the two.
+#
+# Recipe is the prod5k one used by every other method here (sim champion exp19 at
+# base-100k): replay_buffer_sample_pct 1.0, 100k base samples, 24 epochs/cycle,
+# base_lr 5e-5.
+
+job_type: GOLF
+
+# --- Active-learning cycle -----------------------------------------------------
+# 5000 new conformations total, 500 per cycle -> 10 collect+finetune cycles.
+#   num_iterations = max_epochs_num // num_epochs_per_update = 240 // 24 = 10
+num_training_episodes_per_update: 500
+max_total_conformations: 5000
+num_epochs_per_update: 24
+max_epochs_num: 240
+
+# Half the baseline's 64, as every GOLF AL run here does: the loop carries the
+# env, the surrogate oracle and the replay buffer on top of the same training
+# step. Same value the force-variance MVE prod5k run used.
+batch_size: 32
+forces_norm_limit: 10.0
+
+# Evaluation parameters
+num_eval_episodes: 50
+eval_batch_size: 32
+eval_freq: 1
+
+# Logging parameters
+project_name: golf-dimenet-review
+exp_name: golf_mve_dual_energy_prod_buf1_bs100k_epc24_5k
+
+# --- Dataloader paths (nabla_large on the GPU server) ----------------------------------
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters: start from the dual-NLL nabla-large baseline (epoch 500).
+load_baseline:
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-mve-dual/full_cp_epoch_500_nnp
+load_trainer: null
+remap_baseline: true
+full_checkpoint_freq: 5
+light_checkpoint_freq: 1
+
+# --- Server parameters ---------------------------------------------------------
+# Verified against `hostname -I` on the GPU server 2026-09-25. NOT the <internal-ip> in
+# train_GOLF_mve_prod5k.yaml: that address is stale, and a stale redis_host
+# survives startup and only fails hours later at the first DFT submission.
+redis_host: ${oc.env:REDIS_HOST,localhost}
+redis_port: 6380
+
+defaults:
+  - data: GOLF_dataloader.yaml
+  # Not mve_dual_nll_trainer: that one carries ReduceLROnPlateau, which the AL
+  # loop cannot reset per cycle. Losses are identical.
+  - trainer: mve_dual_nll_warmup_cosine_trainer.yaml
+  - policy: lbfgs.yaml
+  - wrapper: optimization.yaml
+  - model: dimenetplusplus_mve_dual.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve.yaml
+  - surrogate_oracle: mve_dual_energy_oracle.yaml
+  - calibration: adaptive_mve_dual_energy
+  - genuine_oracle: dft_oracle.yaml
+  - _self_
+
+# --- Tuned-recipe overrides (merged on top of the composed groups via _self_) --
+data:
+  train_dataset:
+    replay_buffer_sample_pct: 1.0
+    number_of_base_dataset_samples: 100000
+
+trainer:
+  optimizer:
+    lr: 5e-5
+  lr_scheduler:
+    base_lr: 5e-5
+    min_lr: 1.0e-7
+    warmup_lr: 1.0e-8
+    warmup_fraction: 0.1
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

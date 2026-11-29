@@ -1,35 +1,49 @@
-# Ignore all .ipynb
+# Ignore notebooks (outputs are not part of the code release)
 *.ipynb
 **/.ipynb_checkpoints
 
-# Ignore wandb
+# Experiment tracking
 **/wandb/**
 
-# Ingore Jmol --> might remove
-**/Jmol
+# Heavy artifacts — datasets, checkpoints, run outputs — are NOT tracked here;
+# they belong to the data deposit (see README). Keep local trees untracked.
+results/*
+checkpoints/*
+data/*
+paper_data/*
+*.lmdb
+*.pt
+*.traj
+graphify-out/
 
-# Ignore psi4 stuff
-**/timer.dat
-
-# Ignore all __pycache__ and .DS_Store
+# Python
 **/__pycache__
+*.pyc
+.venv*/
+build/
+*.egg-info/
+
+# OS / editor junk
 *.DS_Store
 
-# Ignore logs notebooks and env data
-results
-trajectories
-notebooks
-evaluate_action_norms
-env/data
+# Logs and hydra outputs
+*log
+outputs/
+multirun/
+scripts/training/logs/
+scripts/training/ckpt_eval_jobs/
+scripts/training/_sweep/
 
-# Ignore figures
+# Local DFT queue state
+redis_*.conf
+redis_*.pid
+redis_*.rdb
+scripts/redis_db/
+
+# Generated figures and tables (paper scripts write them outside the repo)
 *.html
 *.png
 *.pdf
 
-# Ignore all trajectories
-*.traj
-
-# Ignore saved torch tensors
-*.pt
-
+# psi4 scratch
+**/timer.dat

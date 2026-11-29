@@ -1,16 +1,24 @@
 #!/bin/bash
-# run_server.sh: Start Redis server with persistence configuration
+# run_server.sh: Start Redis server + reaper daemon
+#
+# The reaper requeues DFT tasks abandoned by dead workers.
+# It starts automatically alongside Redis and is killed on shutdown.
 
 set -euo pipefail
 
-REDIS_HOST="0.0.0.0" REDIS_PORT=6379 DB_DIR="/home/jovyan/tsypin/redis_db"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASE_DIR="$(dirname "$SCRIPT_DIR")"
+
+REDIS_HOST="0.0.0.0" REDIS_PORT=6379 DB_DIR="./scripts/redis_db"
+REAPER_INTERVAL=15
 
 while [[ $# -gt 0 ]]; do
   case $1 in
     --redis-host) REDIS_HOST="$2"; shift 2 ;;
     --redis-port) REDIS_PORT="$2"; shift 2 ;;
     --db-dir)     DB_DIR="$2"; shift 2 ;;
-    *) echo "Usage: $0 [--redis-host HOST] [--redis-port PORT] [--db-dir DIR]"; exit 1 ;;
+    --reaper-interval) REAPER_INTERVAL="$2"; shift 2 ;;
+    *) echo "Usage: $0 [--redis-host HOST] [--redis-port PORT] [--db-dir DIR] [--reaper-interval SEC]"; exit 1 ;;
   esac
 done
 
@@ -45,7 +53,26 @@ EOF
   echo "Redis started successfully"
 fi
 
-trap 'echo "Shutting down Redis..."; redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" shutdown; exit 0' INT TERM
+# Start the reaper alongside Redis
+REAPER_SCRIPT="$BASE_DIR/distributed_dft/reaper.py"
+REAPER_PID=""
+if [[ -f "$REAPER_SCRIPT" ]]; then
+  echo "Starting reaper (interval=${REAPER_INTERVAL}s)..."
+  python "$REAPER_SCRIPT" \
+    --redis-host localhost --redis-port "$REDIS_PORT" \
+    --interval "$REAPER_INTERVAL" &
+  REAPER_PID=$!
+  echo "Reaper started (pid $REAPER_PID)"
+else
+  echo "WARNING: reaper script not found at $REAPER_SCRIPT"
+fi
 
-echo "Server running. Press Ctrl+C to shut down."
-while true; do sleep 3600; done
+trap '
+  echo "Shutting down..."
+  [ -n "$REAPER_PID" ] && kill "$REAPER_PID" 2>/dev/null
+  redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" shutdown
+  exit 0
+' INT TERM
+
+echo "Redis + reaper running. Press Ctrl+C to shut down."
+wait

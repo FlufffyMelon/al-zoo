@@ -9,9 +9,9 @@ project_name: GOLF-pyg-baseline-DDP
 exp_name: baseline_dimenetplusplus_train_medium
 
 # Dataloader paths
-db_path: ${hydra:runtime.cwd}/tsypin/data/train_medium.lmdb
-eval_db_path: ${hydra:runtime.cwd}/tsypin/data/test_trajectories_initial.lmdb
-log_dir: ${hydra:runtime.cwd}/tsypin/GOLF-pyg/results
+db_path: ${hydra:runtime.cwd}/data/train_medium.lmdb
+eval_db_path: ${hydra:runtime.cwd}/data/test_trajectories_initial.lmdb
+log_dir: ${hydra:runtime.cwd}/results
 
 # Checkpoint parameters
 load_baseline: null

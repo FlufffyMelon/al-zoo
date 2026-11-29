@@ -19,35 +19,35 @@ project_name: GOLF-nablaDFT-dimenet-ICML
 exp_name: GOLF-dimenet-neural-warmup-cosine
 
 # Dataloader paths
-db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/train_medium.lmdb
-eval_db_path: /home/jovyan/semenchuk/GOLF-pyg/data/artem_lmdb/test_trajectories_initial.lmdb
-log_dir: /home/jovyan/semenchuk/GOLF-pyg/results
-# log_dir: /home/jovyan/tsypin/GOLF-pyg/results
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/artem_lmdb/train_medium.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/artem_lmdb/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+# log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
 
-# db_path: /mnt/5tb/tsypin/data/train_medium.lmdb
-# eval_db_path: /mnt/5tb/tsypin/data/test_trajectories_initial.lmdb
-# log_dir: /mnt/5tb/tsypin/GOLF-pyg/results
+# db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_medium.lmdb
+# eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+# log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
 
 # Checkpoint parameters
 load_baseline:
-  - /home/jovyan/semenchuk/GOLF-pyg/checkpoints/dimenet-baseline-criteria/light_cp_iter_500_nnp
+  - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/dimenet-baseline-criteria/light_cp_iter_500_nnp
 # load_baseline:
-#   - /mnt/5tb/tsypin/GOLF-pyg/checkpoints/GOLF_nablaDFT_baseline/light_cp_iter_500_nnp
+#   - ${oc.env:AL_ZOO_ROOT,.}/checkpoints/GOLF_nablaDFT_baseline/light_cp_iter_500_nnp
 remap_baseline: True
 load_trainer: null
 full_checkpoint_freq: 10
 light_checkpoint_freq: 1
 
 # Server parameters
-# redis_host: 10.232.120.71
+# redis_host: <internal-ip>
 # redis_port: 6381
-redis_host: 10.232.120.89
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6381
 
 defaults:
   - _self_
   - data: GOLF_dataloader.yaml
-  - trainer: warmup_cosine_trainer.yaml
+  - trainer: default_trainer.yaml
   - policy: lbfgs.yaml
   - wrapper: optimization_neural.yaml
   - model: dimenetplusplus_oc.yaml
@@ -55,7 +55,6 @@ defaults:
   - actor: single_actor.yaml
   - surrogate_oracle: neural_oracle.yaml
   - genuine_oracle: dft_oracle.yaml
-  - calibration: neural_oracle_calibration.yaml
 
 # need this to set working dir as current dir
 hydra:

@@ -270,6 +270,170 @@ class EnsembleOfActors(BasicActor):
                 nnp.load_state_dict(torch.load(filename, map_location=f"cuda:{device}"))
 
 
+class ActorEnsembleHeads(Actor):
+    """Actor for DimeNetPlusPlusEnsembleHeads.
+
+    The wrapped model returns ``(energy, forces, energy_variance, force_variance)``
+    with the same key names as ActorMVE, so the MVE trainer path (NLLLossMVE
+    force loss) and MVE-style oracle work unchanged.
+    """
+
+    def __init__(
+        self,
+        nnp: nn.Module,
+        forces_norm_limit=None,
+        device: int = None,
+    ):
+        super().__init__(nnp, forces_norm_limit, device)
+
+    def forward(self, batch, train=False):
+        energy, forces, energy_variance, force_variance = self.nnp(
+            batch.to(self.device)
+        )
+        self._save_last_output(energy, forces)
+        if train:
+            return {
+                "forces": forces,
+                "energy": energy,
+                "energy_variance": energy_variance,
+                "forces_variance": force_variance,
+            }
+        forces = self._limit_forces_norm(forces, get_atoms_indices_range(batch))
+        return {
+            "forces": forces,
+            "energy": energy,
+            "energy_variance": energy_variance,
+            "forces_variance": force_variance,
+        }
+
+
+class ActorLLPR(Actor):
+    """Actor for DimeNetPlusPlusLLPR.
+
+    The wrapped model returns ``(energy, forces, energy_uncertainty)`` once
+    the Cholesky factor has been computed (i.e. after the first LLPR
+    recompute cycle).  Before that, ``energy_uncertainty`` is ``None`` and
+    is not included in the output dict.
+
+    Exposes pass-through helpers so the pipeline hook can reach the NNP's
+    covariance / calibration methods without caring about DDP wrapping.
+    """
+
+    def __init__(
+        self,
+        nnp: nn.Module,
+        forces_norm_limit=None,
+        device: int = None,
+    ):
+        super().__init__(nnp, forces_norm_limit, device)
+
+    def _nnp_module(self):
+        """Return the unwrapped NNP (handles DDP ``module`` wrapper)."""
+        nnp = self.nnp
+        if hasattr(nnp, "module"):
+            return nnp.module
+        return nnp
+
+    def forward(self, batch, train=False):
+        result = self.nnp(batch.to(self.device))
+        # result is either (energy, forces, uncertainty) or (energy, forces, None)
+        energy, forces, energy_uncertainty = result
+        self._save_last_output(energy, forces)
+
+        if train:
+            out = {"forces": forces, "energy": energy}
+            if energy_uncertainty is not None:
+                out["energy_uncertainty"] = energy_uncertainty
+            return out
+
+        forces = self._limit_forces_norm(forces, get_atoms_indices_range(batch))
+        out = {"forces": forces, "energy": energy}
+        if energy_uncertainty is not None:
+            out["energy_uncertainty"] = energy_uncertainty
+        return out
+
+    # ------------------------------------------------------------------
+    # Pass-through helpers for the pipeline LLPR recompute hook
+    # ------------------------------------------------------------------
+
+    def reset_covariance(self) -> None:
+        self._nnp_module().reset_covariance()
+
+    def accumulate_covariance(self, batch) -> None:
+        self._nnp_module().accumulate_covariance(batch.to(self.device))
+
+    def finalize_covariance(self, distributed: bool = False) -> None:
+        self._nnp_module().finalize_covariance(distributed=distributed)
+
+    def compute_cholesky(self) -> None:
+        self._nnp_module().compute_cholesky()
+
+    def reset_multiplier(self) -> None:
+        self._nnp_module().reset_multiplier()
+
+    def calibrate_multiplier(
+        self, residuals, uncertainties, method="squared_residuals", distributed=True
+    ) -> None:
+        self._nnp_module().calibrate_multiplier(
+            residuals, uncertainties, method=method, distributed=distributed
+        )
+
+    @property
+    def ll_regularizer(self) -> "torch.Tensor":
+        return self._nnp_module().ll_regularizer
+
+    @property
+    def ll_multiplier(self) -> "torch.Tensor":
+        return self._nnp_module().ll_multiplier
+
+    # ------------------------------------------------------------------
+    # Force-branch pass-through helpers
+    # ------------------------------------------------------------------
+
+    def reset_force_covariance(self) -> None:
+        self._nnp_module().reset_force_covariance()
+
+    def accumulate_force_covariance(self, batch, chunk_size: int = 0) -> None:
+        self._nnp_module().accumulate_force_covariance(batch.to(self.device), chunk_size=chunk_size)
+
+    def finalize_force_covariance(self, distributed: bool = False) -> None:
+        self._nnp_module().finalize_force_covariance(distributed=distributed)
+
+    def compute_force_cholesky(self) -> None:
+        self._nnp_module().compute_force_cholesky()
+
+    def reset_force_multiplier(self) -> None:
+        self._nnp_module().reset_force_multiplier()
+
+    def calibrate_force_multiplier(
+        self, residuals, uncertainties, method="squared_residuals", distributed=True
+    ) -> None:
+        self._nnp_module().calibrate_force_multiplier(
+            residuals, uncertainties, method=method, distributed=distributed
+        )
+
+    def predict_with_force_uncertainty(self, batch, chunk_size: int = 0):
+        """Return (energy, forces, sigma_components) with sigma shape (n_atoms, 3)."""
+        return self._nnp_module().predict_with_force_uncertainty(
+            batch.to(self.device), chunk_size=chunk_size
+        )
+
+    def force_uncertainty(self, batch, chunk_size: int = 0) -> "torch.Tensor":
+        """Per-atom isotropic force uncertainty, shape (n_atoms,)."""
+        _, _, sigma_components = self.predict_with_force_uncertainty(
+            batch, chunk_size=chunk_size
+        )
+        return self._nnp_module().per_atom_force_uncertainty(sigma_components).detach()
+
+    @property
+    def ll_force_regularizer(self) -> "torch.Tensor":
+        return self._nnp_module().ll_force_regularizer
+
+    @property
+    def ll_force_multiplier(self) -> "torch.Tensor":
+        return self._nnp_module().ll_force_multiplier
+
+
 # KCALMOL_2_HARTREE = 627.5
 # class RdkitActor(nn.Module):
 #     def __init__(self, env):

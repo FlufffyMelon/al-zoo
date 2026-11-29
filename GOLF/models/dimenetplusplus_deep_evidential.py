@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+from torch_scatter import scatter
+
 from .dimenetplusplus_oc import DimeNetPlusPlusWrap
 
 
@@ -10,11 +12,23 @@ class DimeNetPlusPlusDeepEvidential(DimeNetPlusPlusWrap):
     This model predicts:
     1. Global energy γ_E (scalar per molecule)
     2. Forces γ_F via backpropagation (vectors per atom)
-    3. Per-atom evidential parameters: ν_i, α_i, β_i for uncertainty estimation
+    3. Evidential parameters ν, α, β for uncertainty estimation
+
+    ``evidential_target`` selects what those parameters describe:
+    - "forces": one triple per ATOM, read off the atom embeddings, describing
+      the 3D force residual. Shapes [num_atoms].
+    - "energy": one triple per MOLECULE, read off the atom embeddings summed
+      over each molecule, describing the scalar energy residual. Shapes
+      [num_molecules]. The sum is the same pooling the backbone uses to form
+      the energy itself (dimenetplusplus_oc.py:535), so the evidential head
+      sees exactly the representation the energy is predicted from.
+
+    The heads are identical in both modes -- only their input differs -- so the
+    return signature is unchanged and ActorDeepEvidential works either way.
 
     Uncertainty estimates are computed as:
-    - Aleatoric uncertainty: E[σ²_F_i] = β_i / (α_i - 1)
-    - Epistemic uncertainty: Var[μ_F_i] = β_i / (ν_i * (α_i - 1))
+    - Aleatoric uncertainty: E[σ²] = β / (α - 1)
+    - Epistemic uncertainty: Var[μ] = β / (ν * (α - 1))
     """
 
     def __init__(
@@ -35,6 +49,7 @@ class DimeNetPlusPlusDeepEvidential(DimeNetPlusPlusWrap):
         num_before_skip: int = 1,
         num_after_skip: int = 2,
         num_output_layers: int = 3,
+        evidential_target: str = "forces",
     ) -> None:
         super().__init__(
             node_latent_dim=node_latent_dim,
@@ -54,6 +69,11 @@ class DimeNetPlusPlusDeepEvidential(DimeNetPlusPlusWrap):
             num_after_skip=num_after_skip,
             num_output_layers=num_output_layers,
         )
+
+        assert evidential_target in ("forces", "energy"), (
+            f"evidential_target must be 'forces' or 'energy', got {evidential_target!r}"
+        )
+        self.evidential_target = evidential_target
 
         # Network for predicting ν (nu) - positive parameter
         self.nu_nn = nn.Sequential(
@@ -98,15 +118,21 @@ class DimeNetPlusPlusDeepEvidential(DimeNetPlusPlusWrap):
         # Get energy prediction (γ_E)
         energy = self._forward(data)
 
-        # Compute evidential parameters from atom embeddings
-        # ν (nu): Shape [num_atoms]
-        nu = self.nu_nn(self.atom_embeddings).squeeze(-1)
+        if self.evidential_target == "energy":
+            embeddings = scatter(
+                self.atom_embeddings, data.batch, dim=0, dim_size=energy.size(0)
+            )
+        else:
+            embeddings = self.atom_embeddings
 
-        # α (alpha): Shape [num_atoms], must be > 1
-        alpha = self.alpha_nn(self.atom_embeddings).squeeze(-1) + 1.0
+        # ν (nu)
+        nu = self.nu_nn(embeddings).squeeze(-1)
 
-        # β (beta): Shape [num_atoms]
-        beta = self.beta_nn(self.atom_embeddings).squeeze(-1)
+        # α (alpha), must be > 1
+        alpha = self.alpha_nn(embeddings).squeeze(-1) + 1.0
+
+        # β (beta)
+        beta = self.beta_nn(embeddings).squeeze(-1)
 
         # Calculate forces by gradient if needed (γ_F)
         if self.regress_forces:

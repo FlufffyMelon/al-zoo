@@ -1,0 +1,9 @@
+_target_: GOLF.uncertainty.surrogate_oracles.EnsembleHeadsOracle
+
+# energy_threshold_strategy:
+#   _target_: GOLF.uncertainty.thresholding.FixedThreshold
+#   threshold: 0.000368
+force_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 1e-4
+verbose: false

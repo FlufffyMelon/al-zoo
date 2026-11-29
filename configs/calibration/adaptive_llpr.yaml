@@ -1,0 +1,13 @@
+# Adaptive threshold calibration for the LLPR energy-uncertainty signal.
+# The calibrate_threshold() pass drives the env with the LLPR actor and reads
+# info["energy_dispersion"] (written by LLPROracle) to set the DFT-flag
+# threshold to its target_quantile each AL cycle.
+#
+# LLPR-specific recompute knobs live under the top-level `llpr:` key
+# (read by _llpr_recompute in pipelines.py) rather than here, because
+# covariance recompute happens *before* threshold calibration.
+enabled: true
+num_episodes: 256
+target_quantile: 0.95
+signal: energy         # LLPROracle writes info["energy_dispersion"]
+cos_threshold: null    # cosine-sim gate; null = disabled

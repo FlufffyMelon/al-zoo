@@ -1,0 +1,19 @@
+# Minimal conda environment for DFT worker machines.
+# Installs only what the worker needs — no torch, torch-geometric, GOLF, etc.
+#
+#   conda env create -f worker_env.yml
+#   conda activate golf_dft_env
+#
+# Pin the psi4 version to match whatever your baseline was trained with.
+
+name: golf_dft_env
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - psi4
+  - numpy
+  - pip
+  - pip:
+      - redis
+      - supervisor

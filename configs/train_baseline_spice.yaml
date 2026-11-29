@@ -11,9 +11,9 @@ project_name: GOLF-pyg-baseline-DDP-SPICE
 exp_name: baseline_dimenetplusplus_spice
 
 # Dataloader paths
-db_path: ${hydra:runtime.cwd}/tsypin/data/SPICE/train_wo_outliers.lmdb
-eval_db_path: ${hydra:runtime.cwd}/tsypin/data/SPICE/val_wo_outliers.lmdb 
-log_dir: ${hydra:runtime.cwd}/tsypin/GOLF-pyg/results/SPICE
+db_path: ${hydra:runtime.cwd}/data/SPICE/train_wo_outliers.lmdb
+eval_db_path: ${hydra:runtime.cwd}/data/SPICE/val_wo_outliers.lmdb 
+log_dir: ${hydra:runtime.cwd}/results/SPICE
 
 # Checkpoint parameters
 load_baseline: null

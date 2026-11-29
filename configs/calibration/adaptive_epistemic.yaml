@@ -1,0 +1,12 @@
+# Adaptive uncertainty-threshold calibration for the Deep-Evidential oracle.
+# Same mechanism as calibration/adaptive.yaml, but calibrates the DE epistemic
+# uncertainty signal (info["epistemic_dispersion"]) and writes the result into
+# the oracle's epistemic_threshold_strategy. Before each AL cycle a short no-DFT
+# pass measures the current epistemic-dispersion distribution and sets the
+# DFT-flag threshold to its target_quantile, keeping the flag-rate ~constant as
+# the model grows more confident.
+enabled: true
+num_episodes: 256
+target_quantile: 0.95
+signal: epistemic      # DE epistemic (reducible/model) uncertainty
+cos_threshold: null    # cosine-sim gate; null = disabled

@@ -1,0 +1,30 @@
+# MVE variant carrying BOTH variance heads at once, so one checkpoint can serve
+# either acquisition signal at inference. Same class as dimenetplusplus_mve.yaml
+# and dimenetplusplus_mve_energy.yaml -- only the two flags differ. The heads are
+# independent MLPs over the shared atom embeddings, so this costs one extra head.
+#
+# The point is not to save a baseline: it makes the energy-vs-force signal
+# comparison clean, because the potential is then bit-identical between the two
+# arms instead of being two separately trained models.
+
+_target_: GOLF.models.DimeNetPlusPlusMVE
+
+node_latent_dim: 50
+hidden_channels: 256
+num_blocks: 6
+int_emb_size: 64
+basis_emb_size: 8
+out_emb_channels: 256
+num_spherical: 7
+num_radial: 6
+envelope_exponent: 5
+num_before_skip: 1
+num_after_skip: 2
+num_output_layers: 3
+cutoff: 5.0
+regress_forces: True
+use_pbc: False
+otf_graph: True
+
+return_energy_variance: True
+return_force_variance: True

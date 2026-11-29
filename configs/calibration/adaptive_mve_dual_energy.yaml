@@ -1,0 +1,13 @@
+# Adaptive threshold calibration on the ENERGY dispersion of the dual-head MVE.
+#
+# Identical to adaptive.yaml except `signal`, which selects which key of the
+# oracle's `info` dict the calibration pass reads: "energy" -> energy_dispersion,
+# "force" -> force_magnitude_dispersion (GOLF/uncertainty/calibration.py).
+# The signal here MUST match the threshold strategy set on the oracle -- calibrate
+# on energy while the oracle flags on forces and the measured quantile is written
+# into a threshold that never sees that distribution.
+enabled: true
+num_episodes: 256
+target_quantile: 0.95
+signal: energy
+cos_threshold: null    # cosine-sim gate; null = disabled (correct for MVE oracle)

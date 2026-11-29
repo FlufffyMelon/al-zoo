@@ -1,0 +1,46 @@
+# nabla-large pretrain for the dual-head MVE model (NLL on energy AND forces).
+# Everything outside the model and trainer is identical to
+# train_baseline_mve_energy_large.yaml so the checkpoints stay comparable.
+
+job_type: train_baseline
+
+# Global parameters
+max_epochs_num: 500
+batch_size: 64
+eval_batch_size: 32
+forces_norm_limit: 10.0
+
+# Logging parameters
+project_name: nabla-large-train
+exp_name: baseline_dimenetplusplus_mve_dual_train_large
+
+# Dataloader paths (nabla_large on the GPU server). Absolute, as in
+# train_baseline_ensemble_heads_large.yaml -- the ../../data/artem_lmdb paths
+# still carried by the older baseline configs no longer resolve.
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_large_fn10.lmdb
+eval_db_path: ${oc.env:AL_ZOO_ROOT,.}/data/test_trajectories_initial.lmdb
+log_dir: ${oc.env:AL_ZOO_ROOT,.}/results
+
+# Checkpoint parameters
+load_baseline: null
+load_trainer: null
+remap: true
+full_checkpoint_freq: 50
+light_checkpoint_freq: 10
+
+defaults:
+  - _self_
+  - data: baseline_dataloader.yaml
+  - trainer: mve_dual_nll_trainer.yaml
+  - model: dimenetplusplus_mve_dual.yaml
+  - logger: wandb_logger.yaml
+  - actor: actor_mve
+
+# need this to set working dir as current dir
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+original_work_dir: ${hydra:runtime.cwd}
+
+seed: 42

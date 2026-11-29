@@ -1,0 +1,16 @@
+# Dual-head MVE oracle acquiring on the FORCE variance head.
+#
+# Only the force strategy is set: MVEOracle ORs the two criteria when both are
+# present, which would make the two experiments indistinguishable. Leaving the
+# energy one unset is what isolates the signal under test.
+#
+# The initial threshold is overwritten before the first cycle by
+# calibration/adaptive.yaml (target_quantile 0.95), so its value only matters if
+# calibration is disabled. Kept at mve_oracle.yaml's 1e-4 for that case.
+
+_target_: GOLF.uncertainty.surrogate_oracles.MVEOracle
+
+force_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 1e-4
+verbose: false

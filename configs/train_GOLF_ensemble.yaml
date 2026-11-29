@@ -33,7 +33,7 @@ full_checkpoint_freq: 5
 light_checkpoint_freq: 5
 
 # Server parameters
-redis_host: 10.233.30.252
+redis_host: ${oc.env:REDIS_HOST,localhost}
 redis_port: 6380
 
 defaults:

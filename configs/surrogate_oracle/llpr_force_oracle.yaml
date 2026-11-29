@@ -1,0 +1,15 @@
+# Like llpr_oracle.yaml but uses the force-uncertainty branch (σ_F).
+# LLPRForceOracle reduces per-atom σ_F to per-molecule via scatter-max and
+# writes info["force_magnitude_dispersion"] (signal: force in calibration).
+_target_: GOLF.uncertainty.surrogate_oracles.LLPRForceOracle
+
+force_threshold_strategy:
+  _target_: GOLF.uncertainty.thresholding.FixedThreshold
+  threshold: 5e-3
+
+# Feature components differentiated per backward pass when building the
+# Jacobian. 0 = all 50 at once (fastest, 50x the activation memory of one
+# backward); 10 is the value validated on 64-molecule batches.
+jacobian_chunk_size: 10
+
+verbose: false

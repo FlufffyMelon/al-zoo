@@ -25,7 +25,7 @@ uncertainty_features:
     aggregation: mean
 
 # Data paths - UPDATE THESE FOR YOUR SETUP
-db_path: /home/tsypin/data/train_medium.lmdb
+db_path: ${oc.env:AL_ZOO_ROOT,.}/data/train_medium.lmdb
 
 # Model architecture (DimeNet++)
 model:

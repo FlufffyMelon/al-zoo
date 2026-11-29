@@ -2,8 +2,8 @@
 
 set -e
 
-cd /home/jovyan/semenchuk/GOLF-pyg/scripts/training
-
+cd "$(dirname "$(realpath "$0")")"
+REPO="$(cd ../.. && pwd)"
 # Find and source conda
 if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
     source "$HOME/miniconda3/etc/profile.d/conda.sh"

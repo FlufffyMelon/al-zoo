@@ -1,0 +1,56 @@
+cff-version: 1.2.0
+message: "If you use al-zoo, please cite it as below."
+title: al-zoo
+version: 1.0.0
+date-released: "2026-11-29"
+license: MIT
+repository-code: "https://github.com/[TODO: GitHub org]/al-zoo"
+abstract: >-
+  Benchmark of active-learning strategies for molecular geometry optimization
+  with neural network potentials: five AL methods (MVE, deep evidential
+  regression, an ensemble of prediction heads, LLPR, and the force-field-guided
+  GOLF) fine-tune a DimeNet++ model pretrained on the nablaDFT dataset by
+  querying DFT energies and forces along the model's own optimization
+  trajectories, each paired with a random-sampling control at the same DFT
+  budget. Code behind the paper "Active learning does not outperform random
+  sampling for molecular geometry optimization with neural network
+  potentials".
+authors:
+  - family-names: Semenchuk
+    given-names: Alexey
+    email: semenchuk@airi.net
+    affiliation: Artificial Intelligence Research Institute (AIRI); Moscow Institute of Physics and Technology
+  - family-names: Tsypin
+    given-names: Artem
+    affiliation: Artificial Intelligence Research Institute (AIRI)
+  - family-names: Khrabrov
+    given-names: Kuzma
+    affiliation: Artificial Intelligence Research Institute (AIRI)
+  - family-names: Kadurin
+    given-names: Artur
+    affiliation: Artificial Intelligence Research Institute (AIRI); Kuban State University
+keywords:
+  - active learning
+  - random sampling
+  - uncertainty quantification
+  - neural network potentials
+  - geometry optimization
+  - drug-like molecules
+  - DimeNet++
+  - nablaDFT
+preferred-citation:
+  type: article
+  title: "Active learning does not outperform random sampling for molecular geometry optimization with neural network potentials"
+  authors:
+    - family-names: Semenchuk
+      given-names: Alexey
+    - family-names: Tsypin
+      given-names: Artem
+    - family-names: Khrabrov
+      given-names: Kuzma
+    - family-names: Kadurin
+      given-names: Artur
+  journal: Journal of Cheminformatics
+  year: 2026
+  # TODO: replace with the registered DOI once the paper is published.
+  doi: "10.0000/TODO-paper-doi"
