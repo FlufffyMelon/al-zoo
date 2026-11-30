@@ -1,5 +1,0 @@
-method,checkpoint,sigma_column,std_across_dex,std_within_dex,eta2_from_spread
-LLPR,llpr_energy_N0,sigma_E_kcalmol,0.09703675,0.026126554549819964,0.9324076353879492
-MVE,mve_N0,sigma_F_max_kcalmolA,0.25796178,0.09309788261093378,0.8847620869220655
-DE,de_N0,sigma_F_max_kcalmolA,0.26552665,0.09728720891668903,0.8816444286893158
-Ensemble of heads,ens_heads_N0,sigma_F_max_kcalmolA,0.28012776,0.09701212260767544,0.8929103357685804
