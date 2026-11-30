@@ -140,6 +140,8 @@ MIT-licensed [GOLF](https://github.com/AIRI-Institute/GOLF) implementation of
 Tsypin et al., ICLR 2024; the original copyright notice is preserved in the
 license file.
 
+The v1.0.0 release is archived on Zenodo ([10.5281/zenodo.24694594](https://doi.org/10.5281/zenodo.24694594)).
+
 If you use al-zoo in your work, please cite:
 
 ```bibtex
