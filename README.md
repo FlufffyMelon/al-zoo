@@ -9,7 +9,7 @@ This repository is the official implementation of the paper.
 > **Random sampling rivals active learning for molecular geometry optimization with pretrained neural network potentials.** <br>
 > Manuscript submitted to the *Journal of Cheminformatics*, collection "AI and XAI in Drug Discovery"; the DOI will be added upon acceptance.
 
-**The evaluation results, the selected conformations, the final geometries and the model checkpoints of all runs will be archived in a public data deposit (Zenodo). The repository contains the code for training the models and running the active-learning loop, with the configuration files of all runs. The source LMDB datasets are not part of either; see [Reproducing a paper run](#reproducing-a-paper-run).**
+**The evaluation results, the selected conformations, the final geometries and the model checkpoints of all runs are archived in a public data deposit (Zenodo, [10.5281/zenodo.24694985](https://doi.org/10.5281/zenodo.24694985)). The repository contains the code for training the models and running the active-learning loop, with the configuration files of all runs. The source LMDB datasets are not part of either; see [Reproducing a paper run](#reproducing-a-paper-run).**
 
 **al-zoo** is a benchmark of active-learning (AL) strategies for molecular
 geometry optimization with neural network potentials (NNPs), built on the
