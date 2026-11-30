@@ -1,4 +1,4 @@
-# Active learning does not outperform random sampling for molecular geometry optimization with neural network potentials
+# Random sampling rivals active learning for molecular geometry optimization with pretrained neural network potentials
 
 <p align="left">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-yellow.svg"></a> <a href="https://github.com/AIRI-Institute/GOLF"><img alt="Built on GOLF" src="https://img.shields.io/badge/built%20on-GOLF-blueviolet"></a> <a href="environment.yml"><img alt="Python 3.11" src="https://img.shields.io/badge/python-3.11-blue"></a>
@@ -6,7 +6,7 @@
 
 This repository is the official implementation of the paper.
 > Semenchuk, A., Tsypin, A., Khrabrov, K., and Kadurin, A. (2026). <br>
-> **Active learning does not outperform random sampling for molecular geometry optimization with neural network potentials.** <br>
+> **Random sampling rivals active learning for molecular geometry optimization with pretrained neural network potentials.** <br>
 > Manuscript submitted to the *Journal of Cheminformatics*, collection "AI and XAI in Drug Discovery"; the DOI will be added upon acceptance.
 
 **The evaluation results, the selected conformations, the final geometries and the model checkpoints of all runs will be archived in a public data deposit (Zenodo). The repository contains the code for training the models and running the active-learning loop, with the configuration files of all runs. The source LMDB datasets are not part of either; see [Reproducing a paper run](#reproducing-a-paper-run).**
@@ -144,8 +144,8 @@ If you use al-zoo in your work, please cite:
 
 ```bibtex
 @article{semenchuk2026alzoo,
-  title   = {Active learning does not outperform random sampling for molecular
-             geometry optimization with neural network potentials},
+  title   = {Random sampling rivals active learning for molecular geometry
+             optimization with pretrained neural network potentials},
   author  = {Semenchuk, Alexey and Tsypin, Artem and Khrabrov, Kuzma and Kadurin, Artur},
   journal = {Journal of Cheminformatics},
   year    = {2026},
